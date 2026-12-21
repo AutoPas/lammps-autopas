@@ -751,7 +751,7 @@ foreach(PKG_WITH_INCL CORESHELL DPD-BASIC DPD-SMOOTH MC MISC PHONON QEQ OPENMP K
     include(Packages/${PKG_WITH_INCL})
   endif()
 endforeach()
-include(Packages/USER-AUTOPAS)
+include(Packages/AUTOPAS)
 
 if(PKG_PLUGIN)
   target_compile_definitions(lammps PRIVATE -DLMP_PLUGIN)
