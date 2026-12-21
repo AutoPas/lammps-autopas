@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -31,7 +32,7 @@ FixDPDenergyKokkos<DeviceType>::FixDPDenergyKokkos(LAMMPS *lmp, int narg, char *
   execution_space = ExecutionSpaceFromDevice<DeviceType>::space;
   datamask_read = EMPTY_MASK;
   datamask_modify = EMPTY_MASK;
-  pairDPDEKK = dynamic_cast<decltype(pairDPDEKK)>(pairDPDE);
+  pairDPDEKK = PairDPDfdtEnergyKokkos<DeviceType>::cast(pairDPDE);
   if (!pairDPDEKK)
     error->all(FLERR,"Must use pair_style dpd/fdt/energy/kk with fix dpd/energy/kk");
 }
@@ -47,20 +48,21 @@ void FixDPDenergyKokkos<DeviceType>::take_half_step()
   using AT = ArrayTypes<DeviceType>;
 
   atomKK->sync(execution_space, UCOND_MASK);
-  typename AT::t_efloat_1d uCond = atomKK->k_uCond.view<DeviceType>();
+  typename AT::t_kkfloat_1d uCond = atomKK->k_uCond.view<DeviceType>();
   atomKK->sync(execution_space, UMECH_MASK);
-  typename AT::t_efloat_1d uMech = atomKK->k_uMech.view<DeviceType>();
+  typename AT::t_kkfloat_1d uMech = atomKK->k_uMech.view<DeviceType>();
 
   pairDPDEKK->k_duCond.template sync<DeviceType>();
-  typename AT::t_efloat_1d_const duCond = pairDPDEKK->k_duCond.template view<DeviceType>();
+  typename AT::t_kkfloat_1d_const duCond = pairDPDEKK->k_duCond.template view<DeviceType>();
   pairDPDEKK->k_duMech.template sync<DeviceType>();
-  typename AT::t_efloat_1d_const duMech = pairDPDEKK->k_duMech.template view<DeviceType>();
+  typename AT::t_kkfloat_1d_const duMech = pairDPDEKK->k_duMech.template view<DeviceType>();
 
-  auto dt = update->dt;
+  const KK_FLOAT dt = static_cast<KK_FLOAT>(update->dt);
 
-  Kokkos::parallel_for(nlocal, LAMMPS_LAMBDA(int i) {
-    uCond(i) += 0.5*dt*duCond(i);
-    uMech(i) += 0.5*dt*duMech(i);
+  Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0,nlocal),
+   LAMMPS_LAMBDA(int i) {
+    uCond(i) += static_cast<KK_FLOAT>(0.5)*dt*duCond(i);
+    uMech(i) += static_cast<KK_FLOAT>(0.5)*dt*duMech(i);
   });
 
   atomKK->modified(execution_space, UCOND_MASK);
@@ -85,7 +87,7 @@ void FixDPDenergyKokkos<DeviceType>::final_integrate()
 
 namespace LAMMPS_NS {
 template class FixDPDenergyKokkos<LMPDeviceType>;
-#ifdef KOKKOS_ENABLE_CUDA
+#ifdef LMP_KOKKOS_GPU
 template class FixDPDenergyKokkos<LMPHostType>;
 #endif
 }

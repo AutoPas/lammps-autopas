@@ -1,7 +1,7 @@
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,14 +12,17 @@
 ------------------------------------------------------------------------- */
 
 #include "neigh_request.h"
+
 #include "atom.h"
 #include "memory.h"
+#include "neighbor.h"
 
 using namespace LAMMPS_NS;
+using namespace NeighConst;
 
 /* ---------------------------------------------------------------------- */
 
-NeighRequest::NeighRequest(LAMMPS *lmp) : Pointers(lmp)
+NeighRequest::NeighRequest(LAMMPS *_lmp) : Pointers(_lmp), requestor(nullptr)
 {
   // default ID = 0
 
@@ -37,7 +40,7 @@ NeighRequest::NeighRequest(LAMMPS *lmp) : Pointers(lmp)
   half = 1;
   full = 0;
 
-  // attribute flags, mutiple can be set to 1
+  // attribute flags, multiple can be set to 1
   // default is every reneighboring, not occasional
   // default is use newton_pair setting in force
   // default is no neighbors of ghosts
@@ -51,6 +54,7 @@ NeighRequest::NeighRequest(LAMMPS *lmp) : Pointers(lmp)
   // default is no Kokkos neighbor list build
   // default is no Shardlow Splitting Algorithm (SSA) neighbor list build
   // default is no list-specific cutoff
+  // default is no fixed cutoff for all atom types
   // default is no storage of auxiliary floating point values
 
   occasional = 0;
@@ -66,23 +70,26 @@ NeighRequest::NeighRequest(LAMMPS *lmp) : Pointers(lmp)
   kokkos_host = kokkos_device = 0;
   ssa = 0;
   cut = 0;
+  cut_fixed = 0;
   cutoff = 0.0;
 
   // skip info, default is no skipping
 
   skip = 0;
-  iskip = NULL;
-  ijskip = NULL;
+  iskip = nullptr;
+  ijskip = nullptr;
+  molskip = REGULAR;
 
   // only set when command = 1;
 
-  command_style = NULL;
+  command_style = nullptr;
 
   // info set by Neighbor class when morphing original requests
 
   skiplist = -1;
   off2on = 0;
   copy = 0;
+  trim = 0;
   copylist = -1;
   halffull = 0;
   halffulllist = -1;
@@ -95,9 +102,24 @@ NeighRequest::NeighRequest(LAMMPS *lmp) : Pointers(lmp)
 
 /* ---------------------------------------------------------------------- */
 
+NeighRequest::NeighRequest(LAMMPS *_lmp, void *ptr, int num) : NeighRequest(_lmp)
+{
+  requestor = ptr;
+  requestor_instance = num;
+}
+
+/* ---------------------------------------------------------------------- */
+
+NeighRequest::NeighRequest(NeighRequest *old) : NeighRequest(old->lmp)
+{
+  copy_request(old, 1);
+}
+
+/* ---------------------------------------------------------------------- */
+
 NeighRequest::~NeighRequest()
 {
-  delete [] iskip;
+  delete[] iskip;
   memory->destroy(ijskip);
 }
 
@@ -150,6 +172,7 @@ int NeighRequest::identical(NeighRequest *other)
   if (ssa != other->ssa) same = 0;
   if (copy != other->copy) same = 0;
   if (cutoff != other->cutoff) same = 0;
+  if (cut_fixed != other->cut_fixed) same = 0;
 
   if (skip != other->skip) same = 0;
   if (same && skip && other->skip) same = same_skip(other);
@@ -164,15 +187,15 @@ int NeighRequest::identical(NeighRequest *other)
 
 int NeighRequest::same_skip(NeighRequest *other)
 {
-  int i,j;
+  if (molskip != other->molskip) return 0;
 
-  int ntypes = atom->ntypes;
+  const int ntypes = atom->ntypes;
   int same = 1;
 
-  for (i = 1; i <= ntypes; i++)
+  for (int i = 1; i <= ntypes; i++)
     if (iskip[i] != other->iskip[i]) same = 0;
-  for (i = 1; i <= ntypes; i++)
-    for (j = 1; j <= ntypes; j++)
+  for (int i = 1; i <= ntypes; i++)
+    for (int j = 1; j <= ntypes; j++)
       if (ijskip[i][j] != other->ijskip[i][j]) same = 0;
 
   return same;
@@ -205,7 +228,7 @@ void NeighRequest::copy_request(NeighRequest *other, int skipflag)
   size = other->size;
   history = other->history;
   granonesided = other->granonesided;
-  respainner =  other->respainner;
+  respainner = other->respainner;
   respamiddle = other->respamiddle;
   respaouter = other->respaouter;
   bond = other->bond;
@@ -215,27 +238,120 @@ void NeighRequest::copy_request(NeighRequest *other, int skipflag)
   kokkos_device = other->kokkos_device;
   ssa = other->ssa;
   cut = other->cut;
+  cut_fixed = other->cut_fixed;
   cutoff = other->cutoff;
 
-  iskip = NULL;
-  ijskip = NULL;
+  iskip = nullptr;
+  ijskip = nullptr;
 
   if (!skipflag) return;
 
-  int i,j;
-  int ntypes = atom->ntypes;
+  int i, j;
+  int ntp1 = atom->ntypes + 1;
+
+  skip = other->skip;
 
   if (other->iskip) {
-    iskip = new int[ntypes+1];
-    for (i = 1; i <= ntypes; i++)
-      iskip[i] = other->iskip[i];
+    iskip = new int[ntp1];
+    for (i = 1; i < ntp1; i++) iskip[i] = other->iskip[i];
   }
 
   if (other->ijskip) {
-    memory->create(ijskip,ntypes+1,ntypes+1,"neigh_request:ijskip");
-    for (i = 1; i <= ntypes; i++)
-      for (j = 1; j <= ntypes; j++)
-        ijskip[i][j] = other->ijskip[i][j];
+    memory->create(ijskip, ntp1, ntp1, "neigh_request:ijskip");
+    for (i = 1; i < ntp1; i++)
+      for (j = 1; j < ntp1; j++) ijskip[i][j] = other->ijskip[i][j];
   }
 }
 
+/* ---------------------------------------------------------------------- */
+
+void NeighRequest::apply_flags(int flags)
+{
+  if (flags & REQ_FULL) {
+    half = 0;
+    full = 1;
+  }
+  // clang-format off
+  if (flags & REQ_GHOST)       { ghost = 1; }
+  if (flags & REQ_SIZE)        { size = 1; }
+  if (flags & REQ_HISTORY)     { history = 1; }
+  if (flags & REQ_NEWTON_ON)   { newton = 1; }
+  if (flags & REQ_NEWTON_OFF)  { newton = 2; }
+  if (flags & REQ_OCCASIONAL)  { occasional = 1; }
+  if (flags & REQ_RESPA_INOUT) { respainner = respaouter = 1; }
+  if (flags & REQ_RESPA_ALL)   { respainner = respamiddle = respaouter = 1; }
+  if (flags & REQ_SSA)         { ssa = 1; }
+  if (flags & REQ_ONESIDED)    { granonesided = 1; }
+  // clang-format on
+}
+
+/* ---------------------------------------------------------------------- */
+
+// a requestor with a non-standard cutoff must state how to interpret it,
+//   by calling exactly one of the two methods below
+//   there is deliberately no plain set_cutoff(): the interpretation cannot be
+//   guessed, and getting it wrong silently truncates the list for some type pairs
+
+// _cutoff is the MAXIMUM cutoff across atom types, individual type pairs may
+//   use a shorter cutoff.  This is the usual case for pair styles
+
+void NeighRequest::set_cutoff_max(double _cutoff)
+{
+  cut = 1;
+  cutoff = _cutoff;
+}
+
+// _cutoff applies UNIFORMLY to every atom type pair.  This is the usual case
+//   for fixes/computes analyzing a fixed range (e.g. an RDF)
+
+void NeighRequest::set_cutoff_fixed(double _cutoff)
+{
+  cut = 1;
+  cutoff = _cutoff;
+  cut_fixed = 1;
+}
+
+void NeighRequest::set_id(int _id)
+{
+  id = _id;
+}
+
+void NeighRequest::set_kokkos_device(int flag)
+{
+  kokkos_device = flag;
+}
+
+void NeighRequest::set_kokkos_host(int flag)
+{
+  kokkos_host = flag;
+}
+
+void NeighRequest::set_skip(int *_iskip, int **_ijskip)
+{
+  skip = 1;
+  iskip = _iskip;
+  ijskip = _ijskip;
+}
+
+void NeighRequest::set_molskip(int _molskip)
+{
+  skip = 1;
+  molskip = _molskip;
+}
+
+void NeighRequest::enable_full()
+{
+  half = 0;
+  full = 1;
+}
+
+void NeighRequest::enable_ghost()
+{
+  ghost = 1;
+}
+
+void NeighRequest::enable_intel()
+{
+  intel = 1;
+  omp = 0;
+}

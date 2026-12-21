@@ -1,7 +1,8 @@
-/* ----------------------------------------------------------------------
+// clang-format off
+/* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -24,16 +25,19 @@ namespace LAMMPS_NS {
 struct RandWrap {
   class RanMars* rng;
 
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   RandWrap() {
-    rng = NULL;
+    rng = nullptr;
   }
 
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   double drand() {
     return rng->uniform();
   }
 
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   double normal() {
     return rng->gaussian();
@@ -43,19 +47,19 @@ struct RandWrap {
 class RandPoolWrap : protected Pointers {
  public:
   RandPoolWrap(int, class LAMMPS *);
-  ~RandPoolWrap();
+
   void destroy();
   void init(RanMars*, int);
 
-  KOKKOS_INLINE_FUNCTION
-  RandWrap get_state() const
+  [[nodiscard]] RandWrap get_state() const
   {
-#ifdef KOKKOS_ENABLE_CUDA
+#ifdef LMP_KOKKOS_GPU
     error->all(FLERR,"Cannot use Marsaglia RNG with GPUs");
 #endif
 
     RandWrap rand_wrap;
 
+#ifndef LMP_KOKKOS_GPU
     typedef Kokkos::Experimental::UniqueToken<
       LMPHostType, Kokkos::Experimental::UniqueTokenScope::Global> unique_token_type;
 
@@ -63,15 +67,12 @@ class RandPoolWrap : protected Pointers {
     int tid = (int) unique_token.acquire();
     rand_wrap.rng = random_thr[tid];
     unique_token.release(tid);
+#endif
 
     return rand_wrap;
   }
 
-  KOKKOS_INLINE_FUNCTION
-  void free_state(RandWrap) const
-  {
-
-  }
+  void free_state(RandWrap) const {}
 
  private:
   class RanMars **random_thr;
@@ -82,6 +83,3 @@ class RandPoolWrap : protected Pointers {
 
 #endif
 
-/* ERROR/WARNING messages:
-
-*/

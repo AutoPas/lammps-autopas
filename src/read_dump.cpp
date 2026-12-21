@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -15,84 +16,72 @@
    Contributing author: Timothy Sirk (ARL)
 ------------------------------------------------------------------------- */
 
-// lmptype.h must be first b/c this file uses MAXBIGINT and includes mpi.h
-// due to OpenMPI bug which sets INT64_MAX via its mpi.h
-//   before lmptype.h can set flags to insure it is done correctly
-
 #include "read_dump.h"
-#include <mpi.h>
-#include <cstring>
-#include <string>
-#include "reader.h"
-#include "style_reader.h"
+
 #include "atom.h"
 #include "atom_vec.h"
-#include "update.h"
-#include "domain.h"
 #include "comm.h"
-#include "force.h"
-#include "irregular.h"
+#include "domain.h"
 #include "error.h"
+#include "irregular.h"
 #include "memory.h"
-#include "utils.h"
+#include "reader.h"
+#include "update.h"
+
+#include <cstring>
 
 using namespace LAMMPS_NS;
 
-#define CHUNK 16384
+static constexpr int CHUNK = 16384;
 
-// also in reader_native.cpp
+enum { NOADD, YESADD, KEEPADD };
 
-enum{ID,TYPE,X,Y,Z,VX,VY,VZ,Q,IX,IY,IZ,FX,FY,FZ};
-enum{UNSET,NOSCALE_NOWRAP,NOSCALE_WRAP,SCALE_NOWRAP,SCALE_WRAP};
-enum{NOADD,YESADD,KEEPADD};
+/* ----------------------------------------------------------------------
+   process-global registry of reader style factory functions.  Shared by all
+   LAMMPS instances and persistent across the "clear" command.  Built-in styles
+   are registered once by the generated register_reader_styles().
+------------------------------------------------------------------------- */
+
+CreatorRegistry<ReadDump::ReaderCreator> &ReadDump::reader_styles()
+{
+  static CreatorRegistry<ReadDump::ReaderCreator> registry;
+  return registry;
+}
 
 /* ---------------------------------------------------------------------- */
 
-ReadDump::ReadDump(LAMMPS *lmp) : Pointers(lmp)
+ReadDump::ReadDump(LAMMPS *lmp) :
+    Command(lmp), files(nullptr), readerstyle(nullptr), fieldtype(nullptr), fieldlabel(nullptr),
+    fields(nullptr), buf(nullptr), nsnapatoms(nullptr), readers(nullptr)
 {
-  MPI_Comm_rank(world,&me);
-  MPI_Comm_size(world,&nprocs);
-
-  dimension = domain->dimension;
-  triclinic = domain->triclinic;
-
   nfile = 0;
-  files = NULL;
-
   nnew = maxnew = 0;
   nfield = 0;
-  fieldtype = NULL;
-  fieldlabel = NULL;
-  fields = NULL;
-  buf = NULL;
-
-  int n = strlen("native") + 1;
-  readerstyle = new char[n];
-  strcpy(readerstyle,"native");
+  readerstyle = utils::strdup("native");
 
   nreader = 0;
-  readers = NULL;
-  nsnapatoms = NULL;
   clustercomm = MPI_COMM_NULL;
+  filereader = 0;
+  parallel = 0;
 }
 
 /* ---------------------------------------------------------------------- */
 
 ReadDump::~ReadDump()
 {
-  for (int i = 0; i < nfile; i++) delete [] files[i];
-  delete [] files;
-  for (int i = 0; i < nfield; i++) delete [] fieldlabel[i];
-  delete [] fieldlabel;
-  delete [] fieldtype;
-  delete [] readerstyle;
+  for (int i = 0; i < nfile; i++) delete[] files[i];
+  delete[] files;
+  for (int i = 0; i < nfield; i++) delete[] fieldlabel[i];
+  delete[] fieldlabel;
+  delete[] fieldtype;
+  delete[] readerstyle;
 
   memory->destroy(fields);
   memory->destroy(buf);
 
   for (int i = 0; i < nreader; i++) delete readers[i];
-  delete [] readers;
-  delete [] nsnapatoms;
+  delete[] readers;
+  delete[] nsnapatoms;
 
   MPI_Comm_free(&clustercomm);
 }
@@ -102,22 +91,22 @@ ReadDump::~ReadDump()
 void ReadDump::command(int narg, char **arg)
 {
   if (domain->box_exist == 0)
-    error->all(FLERR,"Read_dump command before simulation box is defined");
+    error->all(FLERR,"Read_dump command before simulation box is defined" + utils::errorurl(33));
 
-  if (narg < 2) error->all(FLERR,"Illegal read_dump command");
+  if (narg < 2) utils::missing_cmd_args(FLERR, "read_dump", error);
 
   store_files(1,&arg[0]);
-  bigint nstep = force->bnumeric(FLERR,arg[1]);
+  bigint nstep = utils::bnumeric(FLERR,arg[1],false,lmp);
 
   int nremain = narg - 2;
   if (nremain) nremain = fields_and_keywords(nremain,&arg[narg-nremain]);
-  else nremain = fields_and_keywords(0,NULL);
+  else nremain = fields_and_keywords(0,nullptr);
   if (nremain) setup_reader(nremain,&arg[narg-nremain]);
-  else setup_reader(0,NULL);
+  else setup_reader(0,nullptr);
 
   // find the snapshot and read/bcast/process header info
 
-  if (me == 0 && screen) fprintf(screen,"Scanning dump file ...\n");
+  if (comm->me == 0) utils::logmesg(lmp,"Scanning dump file ...\n");
 
   bigint ntimestep = seek(nstep,1);
   if (ntimestep < 0)
@@ -126,14 +115,13 @@ void ReadDump::command(int narg, char **arg)
 
   // reset timestep to nstep
 
-  update->reset_timestep(nstep);
+  if (timestepflag) update->reset_timestep(nstep, true);
 
   // counters
 
   // read in the snapshot and reset system
 
-  if (me == 0 && screen)
-    fprintf(screen,"Reading snapshot from dump file ...\n");
+  if (comm->me == 0) utils::logmesg(lmp,"Reading snapshot from dump file ...\n");
 
   bigint natoms_prev = atom->natoms;
   atoms();
@@ -163,26 +151,15 @@ void ReadDump::command(int narg, char **arg)
 
   domain->print_box("  ");
 
-  if (me == 0) {
-    if (screen) {
-      fprintf(screen,"  " BIGINT_FORMAT " atoms before read\n",natoms_prev);
-      fprintf(screen,"  " BIGINT_FORMAT " atoms in snapshot\n",nsnap_all);
-      fprintf(screen,"  " BIGINT_FORMAT " atoms purged\n",npurge_all);
-      fprintf(screen,"  " BIGINT_FORMAT " atoms replaced\n",nreplace_all);
-      fprintf(screen,"  " BIGINT_FORMAT " atoms trimmed\n",ntrim_all);
-      fprintf(screen,"  " BIGINT_FORMAT " atoms added\n",nadd_all);
-      fprintf(screen,"  " BIGINT_FORMAT " atoms after read\n",atom->natoms);
-    }
-    if (logfile) {
-      fprintf(logfile,"  " BIGINT_FORMAT " atoms before read\n",natoms_prev);
-      fprintf(logfile,"  " BIGINT_FORMAT " atoms in snapshot\n",nsnap_all);
-      fprintf(logfile,"  " BIGINT_FORMAT " atoms purged\n",npurge_all);
-      fprintf(logfile,"  " BIGINT_FORMAT " atoms replaced\n",nreplace_all);
-      fprintf(logfile,"  " BIGINT_FORMAT " atoms trimmed\n",ntrim_all);
-      fprintf(logfile,"  " BIGINT_FORMAT " atoms added\n",nadd_all);
-      fprintf(logfile,"  " BIGINT_FORMAT " atoms after read\n",atom->natoms);
-    }
-  }
+  if (comm->me == 0)
+    utils::logmesg(lmp,"  {} atoms before read\n"
+                   "  {} atoms in snapshot\n"
+                   "  {} atoms purged\n"
+                   "  {} atoms replaced\n"
+                   "  {} atoms trimmed\n"
+                   "  {} atoms added\n"
+                   "  {} atoms after read\n",natoms_prev,nsnap_all,
+                   npurge_all,nreplace_all,ntrim_all,nadd_all,atom->natoms);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -195,9 +172,7 @@ void ReadDump::store_files(int nstr, char **str)
   // either all or none of files must have '%' wild-card
 
   for (int i = 0; i < nfile; i++) {
-    int n = strlen(str[i]) + 1;
-    files[i] = new char[n];
-    strcpy(files[i],str[i]);
+    files[i] = utils::strdup(str[i]);
 
     if (i == 0) {
       if (strchr(files[i],'%')) multiproc = 1;
@@ -221,53 +196,56 @@ void ReadDump::setup_reader(int narg, char **arg)
   // multiproc_nfile < nprocs: multiproc_nfile readers, create clusters
   // see read_dump.h for explanation of these variables
 
+  const auto &me = comm->me;
+  const auto &nprocs = comm->nprocs;
+
   if (multiproc == 0) {
     nreader = 1;
     firstfile = -1;
-    MPI_Comm_dup(world,&clustercomm);
+    MPI_Comm_dup(world, &clustercomm);
   } else if (multiproc_nfile >= nprocs) {
-    firstfile = static_cast<int> ((bigint) me * multiproc_nfile/nprocs);
-    int lastfile = static_cast<int> ((bigint) (me+1) * multiproc_nfile/nprocs);
+    firstfile = static_cast<int>((bigint) me * multiproc_nfile/nprocs);
+    int lastfile = static_cast<int>((bigint) (me+1) * multiproc_nfile/nprocs);
     nreader = lastfile - firstfile;
-    MPI_Comm_split(world,me,0,&clustercomm);
+    MPI_Comm_split(world, me, 0, &clustercomm);
   } else if (multiproc_nfile < nprocs) {
     nreader = 1;
-    int icluster = static_cast<int> ((bigint) me * multiproc_nfile/nprocs);
+    int icluster = static_cast<int>((bigint) me * multiproc_nfile/nprocs);
     firstfile = icluster;
-    MPI_Comm_split(world,icluster,0,&clustercomm);
+    MPI_Comm_split(world, icluster, 0, &clustercomm);
   }
 
-  MPI_Comm_rank(clustercomm,&me_cluster);
-  MPI_Comm_size(clustercomm,&nprocs_cluster);
+  MPI_Comm_rank(clustercomm, &me_cluster);
+  MPI_Comm_size(clustercomm, &nprocs_cluster);
   if (me_cluster == 0) filereader = 1;
   else filereader = 0;
 
   readers = new Reader*[nreader];
   nsnapatoms = new bigint[nreader];
+  for (int i=0; i < nreader; ++i) {
+    readers[i] = nullptr;
+    nsnapatoms[i] = 0;
+  }
 
   // create Nreader reader classes per reader
   // match readerstyle to options in style_reader.h
 
-  if (0) return;        // dummy line to enable else-if macro expansion
+  ReaderCreator reader_creator = reader_styles().find(readerstyle);
+  if (reader_creator) {
+    for (int i = 0; i < nreader; i++) readers[i] = reader_creator(lmp);
+  } else error->all(FLERR, utils::check_packages_for_style("reader", readerstyle, lmp));
 
-#define READER_CLASS
-#define ReaderStyle(key,Class) \
-  else if (strcmp(readerstyle,#key) == 0) { \
-    for (int i = 0; i < nreader; i++) \
-      readers[i] = new Class(lmp); \
+  if (utils::strmatch(readerstyle, "^adios")) {
+      // everyone is a reader with adios
+      parallel = 1;
+      filereader = 1;
   }
-#include "style_reader.h"
-#undef READER_CLASS
-
-  // unrecognized style
-
-  else error->all(FLERR,utils::check_packages_for_style("reader",readerstyle,lmp).c_str());
 
   // pass any arguments to readers
 
   if (narg > 0 && filereader)
     for (int i = 0; i < nreader; i++)
-      readers[i]->settings(narg,arg);
+      readers[i]->settings(narg, arg);
 }
 
 /* ----------------------------------------------------------------------
@@ -284,7 +262,7 @@ bigint ReadDump::seek(bigint nrequest, int exact)
 
   // proc 0 finds the timestep in its first reader
 
-  if (me == 0) {
+  if (comm->me == 0 || parallel) {
 
     // exit file loop when dump timestep >= nrequest
     // or files exhausted
@@ -292,16 +270,12 @@ bigint ReadDump::seek(bigint nrequest, int exact)
     for (ifile = 0; ifile < nfile; ifile++) {
       ntimestep = -1;
       if (multiproc) {
-        char *ptr = strchr(files[ifile],'%');
-        char *multiname = new char[strlen(files[ifile]) + 16];
-        *ptr = '\0';
-        sprintf(multiname,"%s%d%s",files[ifile],0,ptr+1);
-        *ptr = '%';
+        std::string multiname = files[ifile];
+        multiname.replace(multiname.find('%'),1,"0");
         readers[0]->open_file(multiname);
-        delete [] multiname;
       } else readers[0]->open_file(files[ifile]);
 
-      while (1) {
+      while (true) {
         eofflag = readers[0]->read_time(ntimestep);
         if (eofflag) break;
         if (ntimestep >= nrequest) break;
@@ -317,10 +291,12 @@ bigint ReadDump::seek(bigint nrequest, int exact)
     if (exact && ntimestep != nrequest) ntimestep = -1;
   }
 
-  // proc 0 broadcasts timestep and currentfile to all procs
+  if (!parallel) {
+    // proc 0 broadcasts timestep and currentfile to all procs
 
-  MPI_Bcast(&ntimestep,1,MPI_LMP_BIGINT,0,world);
-  MPI_Bcast(&currentfile,1,MPI_INT,0,world);
+    MPI_Bcast(&ntimestep,1,MPI_LMP_BIGINT,0,world);
+    MPI_Bcast(&currentfile,1,MPI_INT,0,world);
+  }
 
   // if ntimestep < 0:
   // all filereader procs close all their files and return
@@ -337,17 +313,13 @@ bigint ReadDump::seek(bigint nrequest, int exact)
 
   if (multiproc && filereader) {
     for (int i = 0; i < nreader; i++) {
-      if (me == 0 && i == 0) continue;    // proc 0, reader 0 already found it
-      char *ptr = strchr(files[currentfile],'%');
-      char *multiname = new char[strlen(files[currentfile]) + 16];
-      *ptr = '\0';
-      sprintf(multiname,"%s%d%s",files[currentfile],firstfile+i,ptr+1);
-      *ptr = '%';
+      if (comm->me == 0 && i == 0) continue;    // proc 0, reader 0 already found it
+      std::string multiname = files[currentfile];
+      multiname.replace(multiname.find('%'),1,fmt::format("{}",firstfile+i));
       readers[i]->open_file(multiname);
-      delete [] multiname;
 
       bigint step;
-      while (1) {
+      while (true) {
         eofflag = readers[i]->read_time(step);
         if (eofflag) break;
         if (step == ntimestep) break;
@@ -355,8 +327,7 @@ bigint ReadDump::seek(bigint nrequest, int exact)
       }
 
       if (eofflag)
-        error->one(FLERR,"Read dump parallel files "
-                   "do not all have same timestep");
+        error->one(FLERR,"Read dump parallel files do not all have same timestep");
     }
   }
 
@@ -374,12 +345,12 @@ bigint ReadDump::seek(bigint nrequest, int exact)
 
 bigint ReadDump::next(bigint ncurrent, bigint nlast, int nevery, int nskip)
 {
-  int ifile,eofflag;
+  int ifile = 0, eofflag = 0;
   bigint ntimestep;
 
   // proc 0 finds the timestep in its first reader
 
-  if (me == 0) {
+  if (comm->me == 0 || parallel) {
 
     // exit file loop when dump timestep matches all criteria
     // or files exhausted
@@ -390,17 +361,13 @@ bigint ReadDump::next(bigint ncurrent, bigint nlast, int nevery, int nskip)
       ntimestep = -1;
       if (ifile != currentfile) {
         if (multiproc) {
-          char *ptr = strchr(files[ifile],'%');
-          char *multiname = new char[strlen(files[ifile]) + 16];
-          *ptr = '\0';
-          sprintf(multiname,"%s%d%s",files[ifile],0,ptr+1);
-          *ptr = '%';
+          std::string multiname = files[ifile];
+          multiname.replace(multiname.find('%'),1,"0");
           readers[0]->open_file(multiname);
-          delete [] multiname;
         } else readers[0]->open_file(files[ifile]);
       }
 
-      while (1) {
+      while (true) {
         eofflag = readers[0]->read_time(ntimestep);
         if (eofflag) break;
         if (ntimestep > nlast) break;
@@ -425,17 +392,20 @@ bigint ReadDump::next(bigint ncurrent, bigint nlast, int nevery, int nskip)
     if (ntimestep > nlast) ntimestep = -1;
   }
 
-  // proc 0 broadcasts timestep and currentfile to all procs
+  if (!parallel) {
+    // proc 0 broadcasts timestep and currentfile to all procs
 
-  MPI_Bcast(&ntimestep,1,MPI_LMP_BIGINT,0,world);
-  MPI_Bcast(&currentfile,1,MPI_INT,0,world);
+    MPI_Bcast(&ntimestep,1,MPI_LMP_BIGINT,0,world);
+    MPI_Bcast(&currentfile,1,MPI_INT,0,world);
+  }
 
   // if ntimestep < 0:
   // all filereader procs close all their files and return
 
   if (ntimestep < 0) {
-    for (int i = 0; i < nreader; i++)
-      readers[i]->close_file();
+    if (filereader)
+      for (int i = 0; i < nreader; i++)
+        readers[i]->close_file();
     return ntimestep;
   }
 
@@ -444,17 +414,13 @@ bigint ReadDump::next(bigint ncurrent, bigint nlast, int nevery, int nskip)
 
   if (multiproc && filereader) {
     for (int i = 0; i < nreader; i++) {
-      if (me == 0 && i == 0) continue;
-      char *ptr = strchr(files[currentfile],'%');
-      char *multiname = new char[strlen(files[currentfile]) + 16];
-      *ptr = '\0';
-      sprintf(multiname,"%s%d%s",files[currentfile],firstfile+i,ptr+1);
-      *ptr = '%';
+      if (comm->me == 0 && i == 0) continue;
+      std::string multiname = files[currentfile];
+      multiname.replace(multiname.find('%'),1,fmt::format("{}",firstfile+i));
       readers[i]->open_file(multiname);
-      delete [] multiname;
 
       bigint step;
-      while (1) {
+      while (true) {
         eofflag = readers[i]->read_time(step);
         if (eofflag) break;
         if (step == ntimestep) break;
@@ -462,8 +428,7 @@ bigint ReadDump::next(bigint ncurrent, bigint nlast, int nevery, int nskip)
       }
 
       if (eofflag)
-        error->one(FLERR,"Read dump parallel files "
-                   "do not all have same timestep");
+        error->one(FLERR,"Read dump parallel files do not all have same timestep");
     }
   }
 
@@ -477,21 +442,23 @@ bigint ReadDump::next(bigint ncurrent, bigint nlast, int nevery, int nskip)
 
 void ReadDump::header(int fieldinfo)
 {
-  int boxinfo, triclinic_snap;
+  int boxinfo = 0;
+  int triclinic_snap;
   int fieldflag,xflag,yflag,zflag;
 
   if (filereader) {
     for (int i = 0; i < nreader; i++)
-      nsnapatoms[i] = readers[i]->read_header(box,boxinfo,triclinic_snap,fieldinfo,
-                                              nfield,fieldtype,fieldlabel,
-                                              scaleflag,wrapflag,fieldflag,
-                                              xflag,yflag,zflag);
+      nsnapatoms[i]
+        = readers[i]->read_header(box, boxinfo, triclinic_snap, fieldinfo, nfield, fieldtype,
+                                  fieldlabel, scaleflag, wrapflag, fieldflag, xflag, yflag, zflag);
   }
 
-  MPI_Bcast(nsnapatoms,nreader,MPI_LMP_BIGINT,0,clustercomm);
-  MPI_Bcast(&boxinfo,1,MPI_INT,0,clustercomm);
-  MPI_Bcast(&triclinic_snap,1,MPI_INT,0,clustercomm);
-  MPI_Bcast(&box[0][0],9,MPI_DOUBLE,0,clustercomm);
+  if (!parallel) {
+    MPI_Bcast(nsnapatoms,nreader,MPI_LMP_BIGINT,0,clustercomm);
+    MPI_Bcast(&boxinfo,1,MPI_INT,0,clustercomm);
+    MPI_Bcast(&triclinic_snap,1,MPI_INT,0,clustercomm);
+    MPI_Bcast(&box[0][0],9,MPI_DOUBLE,0,clustercomm);
+  }
 
   // local copy of snapshot box parameters
   // used in xfield,yfield,zfield when converting dump atom to absolute coords
@@ -503,7 +470,7 @@ void ReadDump::header(int fieldinfo)
     yhi = box[1][1];
     zlo = box[2][0];
     zhi = box[2][1];
-    
+
     if (triclinic_snap) {
       xy = box[0][2];
       xz = box[1][2];
@@ -539,44 +506,44 @@ void ReadDump::header(int fieldinfo)
   if (boxflag) {
     if (!boxinfo)
       error->all(FLERR,"No box information in dump, must use 'box no'");
-    else if ((triclinic_snap && !triclinic) ||
-             (!triclinic_snap && triclinic))
+    else if ((triclinic_snap && !domain->triclinic) ||
+             (!triclinic_snap && domain->triclinic))
       error->one(FLERR,"Read_dump triclinic status does not match simulation");
   }
 
   // error check on requested fields existing in dump file
 
   if (fieldflag < 0)
-    error->one(FLERR,"Read_dump field not found in dump file");
+    error->one(FLERR,"One of the requested read_dump per-atom fields not found in dump file");
 
   // all explicitly requested x,y,z must have consistent scaling & wrapping
 
   int value = MAX(xflag,yflag);
   value = MAX(zflag,value);
-  if ((xflag != UNSET && xflag != value) ||
-      (yflag != UNSET && yflag != value) ||
-      (zflag != UNSET && zflag != value))
+  if ((xflag != Reader::UNSET && xflag != value) ||
+      (yflag != Reader::UNSET && yflag != value) ||
+      (zflag != Reader::UNSET && zflag != value))
     error->one(FLERR,
                "Read_dump xyz fields do not have consistent scaling/wrapping");
 
   // set scaled/wrapped based on xyz flags
 
-  value = UNSET;
-  if (xflag != UNSET) value = xflag;
-  if (yflag != UNSET) value = yflag;
-  if (zflag != UNSET) value = zflag;
+  value = Reader::UNSET;
+  if (xflag != Reader::UNSET) value = xflag;
+  if (yflag != Reader::UNSET) value = yflag;
+  if (zflag != Reader::UNSET) value = zflag;
 
-  if (value == UNSET) {
+  if (value == Reader::UNSET) {
     scaled = wrapped = 0;
-  } else if (value == NOSCALE_NOWRAP) {
+  } else if (value == Reader::NOSCALE_NOWRAP) {
     scaled = wrapped = 0;
-  } else if (value == NOSCALE_WRAP) {
+  } else if (value == Reader::NOSCALE_WRAP) {
     scaled = 0;
     wrapped = 1;
-  } else if (value == SCALE_NOWRAP) {
+  } else if (value == Reader::SCALE_NOWRAP) {
     scaled = 1;
     wrapped = 0;
-  } else if (value == SCALE_WRAP) {
+  } else if (value == Reader::SCALE_WRAP) {
     scaled = wrapped = 1;
   }
 
@@ -584,18 +551,18 @@ void ReadDump::header(int fieldinfo)
   // set yindex,zindex = column index of Y and Z fields in fields array
   // needed for unscaling to absolute coords in xfield(), yfield(), zfield()
 
-  if (scaled && triclinic == 1) {
+  if (scaled && domain->triclinic == 1) {
     int flag = 0;
-    if (xflag == UNSET) flag = 1;
-    if (yflag == UNSET) flag = 1;
-    if (dimension == 3 && zflag == UNSET) flag = 1;
+    if (xflag == Reader::UNSET) flag = 1;
+    if (yflag == Reader::UNSET) flag = 1;
+    if (domain->dimension == 3 && zflag == Reader::UNSET) flag = 1;
     if (flag)
       error->one(FLERR,"All read_dump x,y,z fields must be specified for "
                  "scaled, triclinic coords");
 
     for (int i = 0; i < nfield; i++) {
-      if (fieldtype[i] == Y) yindex = i;
-      if (fieldtype[i] == Z) zindex = i;
+      if (fieldtype[i] == Reader::Y) yindex = i;
+      if (fieldtype[i] == Reader::Z) zindex = i;
     }
   }
 }
@@ -613,7 +580,7 @@ void ReadDump::atoms()
   // if purgeflag set, delete all current atoms
 
   if (purgeflag) {
-    if (atom->map_style) atom->map_clear();
+    if (atom->map_style != Atom::MAP_NONE) atom->map_clear();
     npurge = atom->nlocal;
     atom->nlocal = atom->nghost = 0;
     atom->natoms = 0;
@@ -627,18 +594,18 @@ void ReadDump::atoms()
   // migrate old owned atoms to new procs based on atom IDs
   // not necessary if purged all old atoms or if only 1 proc
 
-  if (!purgeflag && nprocs > 1) migrate_old_atoms();
+  if (!purgeflag && comm->nprocs > 1) migrate_old_atoms();
 
   // migrate new snapshot atoms to same new procs based on atom IDs
   // not necessary if purged all old atoms or if only 1 proc
 
-  if (!purgeflag && nprocs > 1) migrate_new_atoms();
+  if (!purgeflag && comm->nprocs > 1) migrate_new_atoms();
 
   // must build map if not a molecular system
   // this will be needed to match new atoms to old atoms
 
   int mapflag = 0;
-  if (atom->map_style == 0) {
+  if (atom->map_style == Atom::MAP_NONE) {
     mapflag = 1;
     atom->map_init();
     atom->map_set();
@@ -659,7 +626,7 @@ void ReadDump::atoms()
 
   if (mapflag) {
     atom->map_delete();
-    atom->map_style = 0;
+    atom->map_style = Atom::MAP_NONE;
   } else {
     atom->nghost = 0;
     atom->map_init();
@@ -674,13 +641,13 @@ void ReadDump::atoms()
     domain->boxhi[0] = xhi;
     domain->boxlo[1] = ylo;
     domain->boxhi[1] = yhi;
-    if (dimension == 3) {
+    if (domain->dimension == 3) {
       domain->boxlo[2] = zlo;
       domain->boxhi[2] = zhi;
     }
-    if (triclinic) {
+    if (domain->triclinic) {
       domain->xy = xy;
-      if (dimension == 3) {
+      if (domain->dimension == 3) {
         domain->xz = xz;
         domain->yz = yz;
       }
@@ -714,7 +681,7 @@ void ReadDump::read_atoms()
   // each reading proc reads one file and splits data across cluster
   // cluster can be all procs or a subset
 
-  if (!multiproc || multiproc_nfile < nprocs) {
+  if (!parallel && (!multiproc || multiproc_nfile < comm->nprocs)) {
     nsnap = nsnapatoms[0];
 
     if (filereader) {
@@ -725,11 +692,11 @@ void ReadDump::read_atoms()
       olast = (bigint) (otherproc+1) * nsnap/nprocs_cluster;
       if (olast-ofirst > MAXSMALLINT)
         error->one(FLERR,"Read dump snapshot is too large for a proc");
-      nnew = static_cast<int> (olast - ofirst);
+      nnew = static_cast<int>(olast - ofirst);
 
       if (nnew > maxnew || maxnew == 0) {
         memory->destroy(fields);
-        maxnew = MAX(nnew,1);    // avoid NULL ptr
+        maxnew = MAX(nnew,1);    // avoid null pointer
         memory->create(fields,maxnew,nfield,"read_dump:fields");
       }
 
@@ -744,12 +711,14 @@ void ReadDump::read_atoms()
         while (nsend < nread) {
           lo = MAX(ofirst,rfirst);
           hi = MIN(olast,rlast);
-          if (otherproc)    // send to otherproc or copy to self
-            MPI_Send(&buf[nsend][0],(hi-lo)*nfield,MPI_DOUBLE,
+          int numel = (hi-lo)*nfield;
+          if (otherproc && numel > 0) { // send to otherproc or copy to self
+            MPI_Send(&buf[nsend][0],numel,MPI_DOUBLE,
                      otherproc,0,clustercomm);
+          }
           else
             memcpy(&fields[rfirst][0],&buf[nsend][0],
-                   (hi-lo)*nfield*sizeof(double));
+                   numel*sizeof(double));
           nsend += hi-lo;
           if (hi == olast) {
             otherproc++;
@@ -766,10 +735,10 @@ void ReadDump::read_atoms()
       olast = (bigint) (me_cluster+1) * nsnap/nprocs_cluster;
       if (olast-ofirst > MAXSMALLINT)
         error->one(FLERR,"Read dump snapshot is too large for a proc");
-      nnew = static_cast<int> (olast - ofirst);
+      nnew = static_cast<int>(olast - ofirst);
       if (nnew > maxnew || maxnew == 0) {
         memory->destroy(fields);
-        maxnew = MAX(nnew,1);     // avoid NULL ptr
+        maxnew = MAX(nnew,1);     // avoid null pointer
         memory->create(fields,maxnew,nfield,"read_dump:fields");
       }
 
@@ -786,16 +755,16 @@ void ReadDump::read_atoms()
   // every proc is a filereader, reads one or more files
   // each proc keeps all data it reads, no communication required
 
-  } else if (multiproc_nfile >= nprocs) {
+  } else if (multiproc_nfile >= comm->nprocs || parallel) {
     bigint sum = 0;
     for (int i = 0; i < nreader; i++)
       sum += nsnapatoms[i];
     if (sum > MAXSMALLINT)
       error->one(FLERR,"Read dump snapshot is too large for a proc");
-    nnew = static_cast<int> (sum);
+    nnew = static_cast<int>(sum);
     if (nnew > maxnew || maxnew == 0) {
       memory->destroy(fields);
-      maxnew = MAX(nnew,1);     // avoid NULL ptr
+      maxnew = MAX(nnew,1);     // avoid null pointer
       memory->create(fields,maxnew,nfield,"read_dump:fields");
     }
 
@@ -804,7 +773,12 @@ void ReadDump::read_atoms()
       nsnap = nsnapatoms[i];
       ntotal = 0;
       while (ntotal < nsnap) {
-        nread = MIN(CHUNK,nsnap-ntotal);
+        if (parallel) {
+          // read the whole thing at once
+          nread = nsnap-ntotal;
+        } else {
+          nread = MIN(CHUNK,nsnap-ntotal);
+        }
         readers[i]->read_atoms(nread,nfield,&fields[nnew+ntotal]);
         ntotal += nread;
       }
@@ -833,18 +807,20 @@ void ReadDump::process_atoms()
 
   int nlocal = atom->nlocal;
   memory->create(updateflag,nlocal,"read_dump:updateflag");
-  for (int i = 0; i < nlocal; i++) updateflag[i] = 0;
+  for (i = 0; i < nlocal; i++) updateflag[i] = 0;
   memory->create(newflag,nnew,"read_dump:newflag");
-  for (int i = 0; i < nnew; i++) newflag[i] = 1;
+  for (i = 0; i < nnew; i++) newflag[i] = 1;
 
   // loop over new atoms
 
   double **x = atom->x;
   double **v = atom->v;
   double *q = atom->q;
+  double *apip_lambda = atom->apip_lambda;
   double **f = atom->f;
   tagint *tag = atom->tag;
   imageint *image = atom->image;
+  tagint *molecule = atom->molecule;
   tagint map_tag_max = atom->map_tag_max;
 
   for (i = 0; i < nnew; i++) {
@@ -854,7 +830,7 @@ void ReadDump::process_atoms()
     // NOTE: atom ID in fields is stored as double, not as ubuf
     //       so can only cast it to tagint, thus cannot be full 64-bit ID
 
-    mtag = static_cast<tagint> (fields[i][0]);
+    mtag = static_cast<tagint>(fields[i][0]);
     if (mtag <= map_tag_max) m = atom->map(mtag);
     else m = -1;
     if (m < 0 || m >= nlocal) continue;
@@ -876,43 +852,49 @@ void ReadDump::process_atoms()
 
       for (ifield = 1; ifield < nfield; ifield++) {
         switch (fieldtype[ifield]) {
-        case X:
+        case Reader::X:
           x[m][0] = xfield(i,ifield);
           break;
-        case Y:
+        case Reader::Y:
           x[m][1] = yfield(i,ifield);
           break;
-        case Z:
+        case Reader::Z:
           x[m][2] = zfield(i,ifield);
           break;
-        case VX:
+        case Reader::VX:
           v[m][0] = fields[i][ifield];
           break;
-        case Q:
+        case Reader::Q:
           q[m] = fields[i][ifield];
           break;
-        case VY:
+        case Reader::MOL:
+          molecule[m] = static_cast<tagint>(fields[i][ifield]);
+          break;
+        case Reader::APIP_LAMBDA:
+          apip_lambda[m] = fields[i][ifield];
+          break;
+        case Reader::VY:
           v[m][1] = fields[i][ifield];
           break;
-        case VZ:
+        case Reader::VZ:
           v[m][2] = fields[i][ifield];
           break;
-        case IX:
-          xbox = static_cast<int> (fields[i][ifield]);
+        case Reader::IX:
+          xbox = static_cast<int>(fields[i][ifield]);
           break;
-        case IY:
-          ybox = static_cast<int> (fields[i][ifield]);
+        case Reader::IY:
+          ybox = static_cast<int>(fields[i][ifield]);
           break;
-        case IZ:
-          zbox = static_cast<int> (fields[i][ifield]);
+        case Reader::IZ:
+          zbox = static_cast<int>(fields[i][ifield]);
           break;
-        case FX:
+        case Reader::FX:
           f[m][0] = fields[i][ifield];
           break;
-        case FY:
+        case Reader::FY:
           f[m][1] = fields[i][ifield];
           break;
-        case FZ:
+        case Reader::FZ:
           f[m][2] = fields[i][ifield];
           break;
         }
@@ -933,7 +915,7 @@ void ReadDump::process_atoms()
   if (trimflag) {
     AtomVec *avec = atom->avec;
 
-    int i = 0;
+    i = 0;
     while (i < nlocal) {
       if (!updateflag[i]) {
         avec->copy(nlocal-1,i,1);
@@ -964,7 +946,7 @@ void ReadDump::process_atoms()
 
   int tflag = 0;
   for (ifield = 0; ifield < nfield; ifield++)
-    if (fieldtype[ifield] == TYPE) tflag = 1;
+    if (fieldtype[ifield] == Reader::TYPE) tflag = 1;
   if (!tflag)
     error->all(FLERR,"Cannot add atoms if dump file does not store atom type");
 
@@ -981,19 +963,32 @@ void ReadDump::process_atoms()
     one[0] = one[1] = one[2] = 0.0;
     for (ifield = 1; ifield < nfield; ifield++) {
       switch (fieldtype[ifield]) {
-      case TYPE:
-        itype = static_cast<int> (fields[i][ifield]);
+      case Reader::TYPE:
+        itype = static_cast<int>(fields[i][ifield]);
         break;
-      case X:
+      case Reader::X:
         one[0] = xfield(i,ifield);
         break;
-      case Y:
+      case Reader::Y:
         one[1] = yfield(i,ifield);
         break;
-      case Z:
+      case Reader::Z:
         one[2] = zfield(i,ifield);
         break;
       }
+    }
+
+    // check if atom type is valid
+
+    if ((itype < 1) || (itype > atom->ntypes)) {
+      tagint newtag = i + 1;
+      if ((atom->tag_enable) && (atom->map_tag_max > 0)) {
+        newtag += atom->map_tag_max;
+      } else {
+        newtag += atom->natoms;
+      }
+      error->all(FLERR, Error::NOLASTLINE, "Atom type {} for new atom-ID {} is out of range",
+                 itype, newtag);
     }
 
     // create the atom on proc that owns it
@@ -1006,7 +1001,9 @@ void ReadDump::process_atoms()
     tag = atom->tag;
     v = atom->v;
     q = atom->q;
+    apip_lambda = atom->apip_lambda;
     image = atom->image;
+    molecule = atom->molecule;
 
     // set atom attributes from other dump file fields
 
@@ -1014,30 +1011,36 @@ void ReadDump::process_atoms()
 
     for (ifield = 0; ifield < nfield; ifield++) {
       switch (fieldtype[ifield]) {
-      case ID:
+      case Reader::ID:
         if (addflag == KEEPADD)
-          tag[m] = static_cast<tagint> (fields[i][ifield]);
+          tag[m] = static_cast<tagint>(fields[i][ifield]);
         break;
-      case VX:
+      case Reader::VX:
         v[m][0] = fields[i][ifield];
         break;
-      case VY:
+      case Reader::VY:
         v[m][1] = fields[i][ifield];
         break;
-      case VZ:
+      case Reader::VZ:
         v[m][2] = fields[i][ifield];
         break;
-      case Q:
+      case Reader::Q:
         q[m] = fields[i][ifield];
         break;
-      case IX:
-        xbox = static_cast<int> (fields[i][ifield]);
+      case Reader::MOL:
+        molecule[m] = static_cast<tagint>(fields[i][ifield]);
         break;
-      case IY:
-        ybox = static_cast<int> (fields[i][ifield]);
+      case Reader::APIP_LAMBDA:
+        apip_lambda[m] = fields[i][ifield];
         break;
-      case IZ:
-        zbox = static_cast<int> (fields[i][ifield]);
+      case Reader::IX:
+        xbox = static_cast<int>(fields[i][ifield]);
+        break;
+      case Reader::IY:
+        ybox = static_cast<int>(fields[i][ifield]);
+        break;
+      case Reader::IZ:
+        zbox = static_cast<int>(fields[i][ifield]);
         break;
       }
 
@@ -1088,9 +1091,9 @@ void ReadDump::migrate_old_atoms()
   int *procassign;
   memory->create(procassign,nlocal,"read_dump:procassign");
   for (int i = 0; i < nlocal; i++)
-    procassign[i] = tag[i] % nprocs;
+    procassign[i] = tag[i] % comm->nprocs;
 
-  Irregular *irregular = new Irregular(lmp);
+  auto *irregular = new Irregular(lmp);
   irregular->migrate_atoms(1,1,procassign);
   delete irregular;
 
@@ -1109,14 +1112,14 @@ void ReadDump::migrate_new_atoms()
 
   memory->create(procassign,nnew,"read_dump:procassign");
   for (int i = 0; i < nnew; i++) {
-    mtag = static_cast<tagint> (fields[i][0]);
-    procassign[i] = mtag % nprocs;
+    mtag = static_cast<tagint>(fields[i][0]);
+    procassign[i] = mtag % comm->nprocs;
   }
 
-  Irregular *irregular = new Irregular(lmp);
+  auto *irregular = new Irregular(lmp);
   int nrecv = irregular->create_data(nnew,procassign,1);
   int newmaxnew = MAX(nrecv,maxnew);
-  newmaxnew = MAX(newmaxnew,1);    // avoid NULL ptr
+  newmaxnew = MAX(newmaxnew,1);    // avoid null pointer
   memory->create(newfields,newmaxnew,nfield,"read_dump:newfields");
   irregular->exchange_data((char *) &fields[0][0],nfield*sizeof(double),
                            (char *) &newfields[0][0]);
@@ -1148,12 +1151,12 @@ void ReadDump::migrate_atoms_by_coords()
   int nlocal = atom->nlocal;
   for (int i = 0; i < nlocal; i++) domain->remap(x[i],image[i]);
 
-  if (triclinic) domain->x2lamda(atom->nlocal);
+  if (domain->triclinic) domain->x2lamda(atom->nlocal);
   domain->reset_box();
-  Irregular *irregular = new Irregular(lmp);
+  auto *irregular = new Irregular(lmp);
   irregular->migrate_atoms(1);
   delete irregular;
-  if (triclinic) domain->lamda2x(atom->nlocal);
+  if (domain->triclinic) domain->lamda2x(atom->nlocal);
 }
 
 /* ----------------------------------------------------------------------
@@ -1162,7 +1165,7 @@ void ReadDump::migrate_atoms_by_coords()
 
 int ReadDump::fields_and_keywords(int narg, char **arg)
 {
-  // per-field vectors, leave space for ID and TYPE
+  // per-field vectors, leave extra space for ID and TYPE
 
   fieldtype = new int[narg+2];
   fieldlabel = new char*[narg+2];
@@ -1178,8 +1181,12 @@ int ReadDump::fields_and_keywords(int narg, char **arg)
                             strcmp(arg[iarg+1],"keep") == 0)) break;
 
   nfield = 0;
-  fieldtype[nfield++] = ID;
-  if (iarg < narg) fieldtype[nfield++] = TYPE;
+  fieldtype[nfield++] = Reader::ID;
+  if (iarg < narg) {
+    // must include type field since we found "add yes" or "add keep"
+    if (comm->me == 0) utils::logmesg(lmp, "Adding 'type' field to requested per-atom fields\n");
+    fieldtype[nfield++] = Reader::TYPE;
+  }
 
   // parse fields
 
@@ -1187,109 +1194,107 @@ int ReadDump::fields_and_keywords(int narg, char **arg)
   while (iarg < narg) {
     int type = whichtype(arg[iarg]);
     if (type < 0) break;
-    if (type == Q && !atom->q_flag)
-      error->all(FLERR,"Read dump of atom property that isn't allocated");
-    fieldtype[nfield++] = type;
+    if (type == Reader::Q && !atom->q_flag)
+      error->all(FLERR,"Read dump of charge property that isn't supported by atom style");
+    if (type == Reader::MOL && !atom->molecule_flag)
+      error->all(FLERR,"Read dump of molecule ID that isn't supported by atom style");
+    if (type == Reader::APIP_LAMBDA && !atom->apip_lambda_flag)
+      error->all(FLERR,"Read dump of apip_lambda property that isn't supported by atom style");
+
     iarg++;
+    if (type == Reader::ID) continue; // already present since added by default
+    if ((type == Reader::TYPE) && (nfield > 1) && (fieldtype[1] == Reader::TYPE)) continue;
+    fieldtype[nfield++] = type;
   }
 
   // check for no fields
 
-  if (fieldtype[nfield-1] == ID || fieldtype[nfield-1] == TYPE)
-    error->all(FLERR,"Illegal read_dump command");
+  if (fieldtype[nfield-1] == Reader::ID || fieldtype[nfield-1] == Reader::TYPE)
+    error->all(FLERR,"Read_dump command has no or invalid attribute fields");
 
-  if (dimension == 2) {
+  if (domain->dimension == 2) {
     for (int i = 0; i < nfield; i++)
-      if (fieldtype[i] == Z || fieldtype[i] == VZ ||
-          fieldtype[i] == IZ || fieldtype[i] == FZ)
-        error->all(FLERR,"Illegal read_dump command");
+      if (fieldtype[i] == Reader::Z || fieldtype[i] == Reader::VZ ||
+          fieldtype[i] == Reader::IZ || fieldtype[i] == Reader::FZ)
+        error->all(FLERR,"Read_dump must not read z-dimension data with 2d system");
   }
 
   for (int i = 0; i < nfield; i++)
     for (int j = i+1; j < nfield; j++)
       if (fieldtype[i] == fieldtype[j])
-        error->all(FLERR,"Duplicate fields in read_dump command");
+        error->all(FLERR,"Duplicate fields {} and {} in read_dump command", arg[i], arg[j]);
 
   // parse optional args
 
   multiproc_nfile = 0;
   boxflag = 1;
+  timestepflag = 1;
   replaceflag = 1;
   purgeflag = 0;
   trimflag = 0;
   addflag = NOADD;
-  for (int i = 0; i < nfield; i++) fieldlabel[i] = NULL;
+  for (int i = 0; i < nfield; i++) fieldlabel[i] = nullptr;
   scaleflag = 0;
   wrapflag = 1;
 
   while (iarg < narg) {
     if (strcmp(arg[iarg],"nfile") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal read_dump command");
-      multiproc_nfile = force->inumeric(FLERR,arg[iarg+1]);
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "read_dump nfile", error);
+      multiproc_nfile = utils::inumeric(FLERR,arg[iarg+1],false,lmp);
       iarg += 2;
     } else if (strcmp(arg[iarg],"box") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal read_dump command");
-      if (strcmp(arg[iarg+1],"yes") == 0) boxflag = 1;
-      else if (strcmp(arg[iarg+1],"no") == 0) boxflag = 0;
-      else error->all(FLERR,"Illegal read_dump command");
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "read_dump box", error);
+      boxflag = utils::logical(FLERR,arg[iarg+1],false,lmp);
+      iarg += 2;
+    } else if (strcmp(arg[iarg],"timestep") == 0) {
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "read_dump timestep", error);
+      timestepflag = utils::logical(FLERR,arg[iarg+1],false,lmp);
       iarg += 2;
     } else if (strcmp(arg[iarg],"replace") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal read_dump command");
-      if (strcmp(arg[iarg+1],"yes") == 0) replaceflag = 1;
-      else if (strcmp(arg[iarg+1],"no") == 0) replaceflag = 0;
-      else error->all(FLERR,"Illegal read_dump command");
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "read_dump replace", error);
+      replaceflag = utils::logical(FLERR,arg[iarg+1],false,lmp);
       iarg += 2;
     } else if (strcmp(arg[iarg],"purge") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal read_dump command");
-      if (strcmp(arg[iarg+1],"yes") == 0) purgeflag = 1;
-      else if (strcmp(arg[iarg+1],"no") == 0) purgeflag = 0;
-      else error->all(FLERR,"Illegal read_dump command");
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "read_dump purge", error);
+      purgeflag = utils::logical(FLERR,arg[iarg+1],false,lmp);
       iarg += 2;
     } else if (strcmp(arg[iarg],"trim") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal read_dump command");
-      if (strcmp(arg[iarg+1],"yes") == 0) trimflag = 1;
-      else if (strcmp(arg[iarg+1],"no") == 0) trimflag = 0;
-      else error->all(FLERR,"Illegal read_dump command");
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "read_dump trim", error);
+      trimflag = utils::logical(FLERR,arg[iarg+1],false,lmp);
       iarg += 2;
     } else if (strcmp(arg[iarg],"add") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal read_dump command");
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "read_dump add", error);
       if (strcmp(arg[iarg+1],"yes") == 0) addflag = YESADD;
       else if (strcmp(arg[iarg+1],"no") == 0) addflag = NOADD;
+      else if (strcmp(arg[iarg+1],"true") == 0) addflag = YESADD;
+      else if (strcmp(arg[iarg+1],"false") == 0) addflag = NOADD;
       else if (strcmp(arg[iarg+1],"keep") == 0) addflag = KEEPADD;
-      else error->all(FLERR,"Illegal read_dump command");
+      else error->all(FLERR,"Unknown read_dump add keyword {}", arg[iarg+1]);
       iarg += 2;
     } else if (strcmp(arg[iarg],"label") == 0) {
-      if (iarg+3 > narg) error->all(FLERR,"Illegal read_dump command");
+      if (iarg+3 > narg) utils::missing_cmd_args(FLERR, "read_dump label", error);
       int type = whichtype(arg[iarg+1]);
       int i;
       for (i = 0; i < nfield; i++)
         if (type == fieldtype[i]) break;
       if (i == nfield) error->all(FLERR,"Illegal read_dump command");
-      int n = strlen(arg[iarg+2]) + 1;
-      fieldlabel[i] = new char[n];
-      strcpy(fieldlabel[i],arg[iarg+2]);
+      fieldlabel[i] = utils::strdup(arg[iarg+2]);
       iarg += 3;
     } else if (strcmp(arg[iarg],"scaled") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal read_dump command");
-      if (strcmp(arg[iarg+1],"yes") == 0) scaleflag = 1;
-      else if (strcmp(arg[iarg+1],"no") == 0) scaleflag = 0;
-      else error->all(FLERR,"Illegal read_dump command");
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "read_dump scaled", error);
+      scaleflag = utils::logical(FLERR,arg[iarg+1],false,lmp);
       iarg += 2;
     } else if (strcmp(arg[iarg],"wrapped") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal read_dump command");
-      if (strcmp(arg[iarg+1],"yes") == 0) wrapflag = 1;
-      else if (strcmp(arg[iarg+1],"no") == 0) wrapflag = 0;
-      else error->all(FLERR,"Illegal read_dump command");
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "read_dump wrapped", error);
+      wrapflag = utils::logical(FLERR,arg[iarg+1],false,lmp);
       iarg += 2;
     } else if (strcmp(arg[iarg],"format") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal read_dump command");
-      delete [] readerstyle;
-      int n = strlen(arg[iarg+1]) + 1;
-      readerstyle = new char[n];
-      strcpy(readerstyle,arg[iarg+1]);
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "read_dump format", error);
+      delete[] readerstyle;
+      readerstyle = utils::strdup(arg[iarg+1]);
       iarg += 2;
       break;
-    } else error->all(FLERR,"Illegal read_dump command");
+    } else error->all(FLERR,"Unknown read_dump keyword: {}",arg[iarg]);
   }
 
   if (multiproc == 0 && multiproc_nfile)
@@ -1314,21 +1319,23 @@ int ReadDump::fields_and_keywords(int narg, char **arg)
 int ReadDump::whichtype(char *str)
 {
   int type = -1;
-  if (strcmp(str,"id") == 0) type = ID;
-  else if (strcmp(str,"type") == 0) type = TYPE;
-  else if (strcmp(str,"x") == 0) type = X;
-  else if (strcmp(str,"y") == 0) type = Y;
-  else if (strcmp(str,"z") == 0) type = Z;
-  else if (strcmp(str,"vx") == 0) type = VX;
-  else if (strcmp(str,"vy") == 0) type = VY;
-  else if (strcmp(str,"vz") == 0) type = VZ;
-  else if (strcmp(str,"q") == 0) type = Q;
-  else if (strcmp(str,"ix") == 0) type = IX;
-  else if (strcmp(str,"iy") == 0) type = IY;
-  else if (strcmp(str,"iz") == 0) type = IZ;
-  else if (strcmp(str,"fx") == 0) type = FX;
-  else if (strcmp(str,"fy") == 0) type = FY;
-  else if (strcmp(str,"fz") == 0) type = FZ;
+  if (strcmp(str,"id") == 0) type = Reader::ID;
+  else if (strcmp(str,"type") == 0) type = Reader::TYPE;
+  else if (strcmp(str,"x") == 0) type = Reader::X;
+  else if (strcmp(str,"y") == 0) type = Reader::Y;
+  else if (strcmp(str,"z") == 0) type = Reader::Z;
+  else if (strcmp(str,"vx") == 0) type = Reader::VX;
+  else if (strcmp(str,"vy") == 0) type = Reader::VY;
+  else if (strcmp(str,"vz") == 0) type = Reader::VZ;
+  else if (strcmp(str,"mol") == 0) type = Reader::MOL;
+  else if (strcmp(str,"q") == 0) type = Reader::Q;
+  else if (strcmp(str,"apip_lambda") == 0) type = Reader::APIP_LAMBDA;
+  else if (strcmp(str,"ix") == 0) type = Reader::IX;
+  else if (strcmp(str,"iy") == 0) type = Reader::IY;
+  else if (strcmp(str,"iz") == 0) type = Reader::IZ;
+  else if (strcmp(str,"fx") == 0) type = Reader::FX;
+  else if (strcmp(str,"fy") == 0) type = Reader::FY;
+  else if (strcmp(str,"fz") == 0) type = Reader::FZ;
   return type;
 }
 
@@ -1341,8 +1348,8 @@ int ReadDump::whichtype(char *str)
 double ReadDump::xfield(int i, int j)
 {
   if (!scaled) return fields[i][j];
-  else if (!triclinic) return fields[i][j]*xprd + xlo;
-  else if (dimension == 2)
+  else if (!domain->triclinic) return fields[i][j]*xprd + xlo;
+  else if (domain->dimension == 2)
     return xprd*fields[i][j] + xy*fields[i][yindex] + xlo;
   return xprd*fields[i][j] + xy*fields[i][yindex] + xz*fields[i][zindex] + xlo;
 }
@@ -1350,8 +1357,8 @@ double ReadDump::xfield(int i, int j)
 double ReadDump::yfield(int i, int j)
 {
   if (!scaled) return fields[i][j];
-  else if (!triclinic) return fields[i][j]*yprd + ylo;
-  else if (dimension == 2) return yprd*fields[i][j] + ylo;
+  else if (!domain->triclinic) return fields[i][j]*yprd + ylo;
+  else if (domain->dimension == 2) return yprd*fields[i][j] + ylo;
   return yprd*fields[i][j] + yz*fields[i][zindex] + ylo;
 }
 

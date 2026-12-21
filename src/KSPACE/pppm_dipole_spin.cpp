@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,53 +17,40 @@
 ------------------------------------------------------------------------- */
 
 #include "pppm_dipole_spin.h"
-#include <mpi.h>
-#include <cstring>
+
 #include "atom.h"
 #include "comm.h"
-#include "gridcomm.h"
-#include "force.h"
-#include "pair.h"
 #include "domain.h"
-#include "memory.h"
 #include "error.h"
+#include "force.h"
+#include "grid3d.h"
+#include "math_const.h"
+#include "memory.h"
+#include "neighbor.h"
+#include "pair.h"
 #include "update.h"
 
-#include "math_const.h"
+#include <cstring>
 
 using namespace LAMMPS_NS;
 using namespace MathConst;
 
-#define MAXORDER 7
-#define OFFSET 16384
-#define LARGE 10000.0
-#define SMALL 0.00001
-#define EPS_HOC 1.0e-7
-
-enum{REVERSE_MU};
-enum{FORWARD_MU,FORWARD_MU_PERATOM};
-
-#ifdef FFT_SINGLE
-#define ZEROF 0.0f
-#define ONEF  1.0f
-#else
-#define ZEROF 0.0
-#define ONEF  1.0
-#endif
+static constexpr int MAXORDER = 7;
+static constexpr FFT_SCALAR ZEROF = 0.0;
 
 /* ---------------------------------------------------------------------- */
 
-PPPMDipoleSpin::PPPMDipoleSpin(LAMMPS *lmp) : 
+PPPMDipoleSpin::PPPMDipoleSpin(LAMMPS *lmp) :
   PPPMDipole(lmp)
 {
   dipoleflag = 0;
   spinflag = 1;
-  
-  hbar = force->hplanck/MY_2PI;         	// eV/(rad.THz)
-  mub = 9.274e-4;                     		// in A.Ang^2
-  mu_0 = 785.15;               			// in eV/Ang/A^2
-  mub2mu0 = mub * mub * mu_0 / (4.0*MY_PI);	// in eV.Ang^3
-  mub2mu0hbinv = mub2mu0 / hbar;        	// in rad.THz
+
+  hbar = force->hplanck/MY_2PI;                 // eV/(rad.THz)
+  mub = 9.274e-4;                               // in A.Ang^2
+  mu_0 = 784.15;                                // in eV/Ang/A^2
+  mub2mu0 = mub * mub * mu_0 / (4.0*MY_PI);     // in eV.Ang^3
+  mub2mu0hbinv = mub2mu0 / hbar;                // in rad.THz
 }
 
 /* ----------------------------------------------------------------------
@@ -75,10 +63,10 @@ PPPMDipoleSpin::~PPPMDipoleSpin()
 
   deallocate();
   if (peratom_allocate_flag) deallocate_peratom();
-  fft1 = NULL;
-  fft2 = NULL;
-  remap = NULL;
-  cg_dipole = NULL;
+  fft1 = nullptr;
+  fft2 = nullptr;
+  remap = nullptr;
+  gc_dipole = nullptr;
 }
 
 /* ----------------------------------------------------------------------
@@ -87,15 +75,12 @@ PPPMDipoleSpin::~PPPMDipoleSpin()
 
 void PPPMDipoleSpin::init()
 {
-  if (me == 0) {
-    if (screen) fprintf(screen,"PPPMDipoleSpin initialization ...\n");
-    if (logfile) fprintf(logfile,"PPPMDipoleSpin initialization ...\n");
-  }
+  if (me == 0) utils::logmesg(lmp,"PPPMDipoleSpin initialization ...\n");
 
   // error check
 
   spinflag = atom->sp?1:0;
-  
+
   triclinic_check();
 
   if (triclinic != domain->triclinic)
@@ -103,14 +88,13 @@ void PPPMDipoleSpin::init()
 
   if (domain->dimension == 2) error->all(FLERR,
                                          "Cannot use PPPMDipoleSpin with 2d simulation");
-  if (comm->style != 0)
-    error->universe_all(FLERR,"PPPMDipoleSpin can only currently be used with "
-                        "comm_style brick");
+  if (comm->style != Comm::BRICK)
+    error->universe_all(FLERR,"PPPMDipoleSpin can only currently be used with comm_style brick");
 
   if (!atom->sp) error->all(FLERR,"Kspace style requires atom attribute sp");
 
-  if (atom->sp && differentiation_flag == 1) error->all(FLERR,"Cannot (yet) use"
-     " kspace_modify diff ad with spins");
+  if (atom->sp && differentiation_flag == 1)
+    error->all(FLERR,"Cannot (yet) use kspace_modify diff ad with spins");
 
   if (spinflag && strcmp(update->unit_style,"metal") != 0)
     error->all(FLERR,"'metal' units have to be used with spins");
@@ -123,11 +107,12 @@ void PPPMDipoleSpin::init()
       error->all(FLERR,"Incorrect boundaries with slab PPPMDipoleSpin");
   }
 
-  if (order < 2 || order > MAXORDER) {
-    char str[128];
-    sprintf(str,"PPPMDipoleSpin order cannot be < 2 or > than %d",MAXORDER);
-    error->all(FLERR,str);
-  }
+  if (order < 2 || order > MAXORDER)
+    error->all(FLERR,"PPPMDipoleSpin order cannot be < 2 or > {}",MAXORDER);
+
+  // compute two charge force
+
+  two_charge();
 
   // extract short-range Coulombic cutoff from pair style
 
@@ -138,16 +123,16 @@ void PPPMDipoleSpin::init()
   pair_check();
 
   int itmp = 0;
-  double *p_cutoff = (double *) force->pair->extract("cut_coul",itmp);
+  auto *p_cutoff = (double *) force->pair->extract("cut_coul",itmp);
   // check the correct extract here
-  if (p_cutoff == NULL)
+  if (p_cutoff == nullptr)
     error->all(FLERR,"KSpace style is incompatible with Pair style");
   cutoff = *p_cutoff;
 
   // kspace TIP4P not yet supported
   // qdist = offset only for TIP4P fictitious charge
-  
-  qdist = 0.0; 
+
+  qdist = 0.0;
   if (tip4pflag)
     error->all(FLERR,"Cannot yet use TIP4P with PPPMDipoleSpin");
 
@@ -173,11 +158,9 @@ void PPPMDipoleSpin::init()
   //   or overlap is allowed, then done
   // else reduce order and try again
 
-  int (*procneigh)[2] = comm->procneigh;
-
-  GridComm *cgtmp = NULL;
+  gc_dipole = nullptr;
   int iteration = 0;
-    
+
   while (order >= minorder) {
     if (iteration && me == 0)
       error->warning(FLERR,"Reducing PPPMDipoleSpin order b/c stencil extends "
@@ -188,24 +171,28 @@ void PPPMDipoleSpin::init()
     set_grid_local();
     if (overlap_allowed) break;
 
-    cgtmp = new GridComm(lmp,world,1,1,
-                         nxlo_in,nxhi_in,nylo_in,nyhi_in,nzlo_in,nzhi_in,
-                         nxlo_out,nxhi_out,nylo_out,nyhi_out,nzlo_out,nzhi_out,
-                         procneigh[0][0],procneigh[0][1],procneigh[1][0],
-                         procneigh[1][1],procneigh[2][0],procneigh[2][1]);
-    cgtmp->ghost_notify();
-    if (!cgtmp->ghost_overlap()) break;
-    delete cgtmp;
+    gc_dipole = new Grid3d(lmp,world,nx_pppm,ny_pppm,nz_pppm);
+    gc_dipole->set_distance(0.5*neighbor->skin + qdist);
+    gc_dipole->set_stencil_atom(-nlower,nupper);
+    gc_dipole->set_shift_atom(shiftatom_lo,shiftatom_hi);
+    gc_dipole->set_zfactor(slab_volfactor);
+
+    gc_dipole->setup_grid(nxlo_in,nxhi_in,nylo_in,nyhi_in,nzlo_in,nzhi_in,
+                          nxlo_out,nxhi_out,nylo_out,nyhi_out,nzlo_out,nzhi_out);
+
+    int tmp1,tmp2;
+    gc_dipole->setup_comm(tmp1,tmp2);
+    if (gc_dipole->ghost_adjacent()) break;
+    delete gc_dipole;
 
     order--;
     iteration++;
   }
 
   if (order < minorder) error->all(FLERR,"PPPMDipoleSpin order < minimum allowed order");
-  if (!overlap_allowed && cgtmp->ghost_overlap())
-    error->all(FLERR,"PPPMDipoleSpin grid stencil extends "
-               "beyond nearest neighbor processor");
-  if (cgtmp) delete cgtmp;
+  if (!overlap_allowed && !gc_dipole->ghost_adjacent())
+    error->all(FLERR,"PPPMDipoleSpin grid stencil extends beyond nearest neighbor processor");
+  delete gc_dipole;
 
   // adjust g_ewald
 
@@ -215,6 +202,19 @@ void PPPMDipoleSpin::init()
 
   double estimated_accuracy = final_accuracy_dipole();
 
+  // allocate K-space dependent memory
+  // don't invoke allocate peratom(), will be allocated when needed
+  // must happen before printing the stats below, since allocate()
+  // is what sets ngrid and nfft_both
+
+  allocate();
+
+  // pre-compute Green's function denominator expansion
+  // pre-compute 1d charge distribution coefficients
+
+  compute_gf_denom();
+  compute_rho_coeff();
+
   // print stats
 
   int ngrid_max,nfft_both_max;
@@ -222,51 +222,18 @@ void PPPMDipoleSpin::init()
   MPI_Allreduce(&nfft_both,&nfft_both_max,1,MPI_INT,MPI_MAX,world);
 
   if (me == 0) {
-
-#ifdef FFT_SINGLE
-    const char fft_prec[] = "single";
-#else
-    const char fft_prec[] = "double";
-#endif
-
-    if (screen) {
-      fprintf(screen,"  G vector (1/distance) = %g\n",g_ewald);
-      fprintf(screen,"  grid = %d %d %d\n",nx_pppm,ny_pppm,nz_pppm);
-      fprintf(screen,"  stencil order = %d\n",order);
-      fprintf(screen,"  estimated absolute RMS force accuracy = %g\n",
-              estimated_accuracy);
-      fprintf(screen,"  estimated relative force accuracy = %g\n",
-              estimated_accuracy/two_charge_force);
-      fprintf(screen,"  using %s precision FFTs\n",fft_prec);
-      fprintf(screen,"  3d grid and FFT values/proc = %d %d\n",
-              ngrid_max,nfft_both_max);
-    }
-    if (logfile) {
-      fprintf(logfile,"  G vector (1/distance) = %g\n",g_ewald);
-      fprintf(logfile,"  grid = %d %d %d\n",nx_pppm,ny_pppm,nz_pppm);
-      fprintf(logfile,"  stencil order = %d\n",order);
-      fprintf(logfile,"  estimated absolute RMS force accuracy = %g\n",
-              estimated_accuracy);
-      fprintf(logfile,"  estimated relative force accuracy = %g\n",
-              estimated_accuracy/two_charge_force);
-      fprintf(logfile,"  using %s precision FFTs\n",fft_prec);
-      fprintf(logfile,"  3d grid and FFT values/proc = %d %d\n",
-              ngrid_max,nfft_both_max);
-    }
+    std::string mesg = fmt::format("  G vector (1/distance) = {:.8g}\n",g_ewald);
+    mesg += fmt::format("  grid = {} {} {}\n",nx_pppm,ny_pppm,nz_pppm);
+    mesg += fmt::format("  stencil order = {}\n",order);
+    mesg += fmt::format("  estimated absolute RMS force accuracy = {:.8g}\n",
+                       estimated_accuracy);
+    mesg += fmt::format("  estimated relative force accuracy = {:.8g}\n",
+                       estimated_accuracy/two_charge_force);
+    mesg += "  using " LMP_FFT_PREC " precision " LMP_FFT_LIB "\n";
+    mesg += fmt::format("  3d grid and FFT values/proc = {} {}\n",
+                       ngrid_max,nfft_both_max);
+    utils::logmesg(lmp,mesg);
   }
-
-  // allocate K-space dependent memory
-  // don't invoke allocate peratom(), will be allocated when needed
-
-  allocate();
-  cg_dipole->ghost_notify();
-  cg_dipole->setup();
-
-  // pre-compute Green's function denominator expansion
-  // pre-compute 1d charge distribution coefficients
-
-  compute_gf_denom();
-  compute_rho_coeff();
 }
 
 /* ----------------------------------------------------------------------
@@ -288,11 +255,7 @@ void PPPMDipoleSpin::compute(int eflag, int vflag)
     error->all(FLERR,"Cannot (yet) compute per-atom virial "
                        "with kspace style pppm/dipole/spin");
 
-  if (evflag_atom && !peratom_allocate_flag) {
-    allocate_peratom();
-    cg_peratom_dipole->ghost_notify();
-    cg_peratom_dipole->setup();
-  }
+  if (evflag_atom && !peratom_allocate_flag) allocate_peratom();
 
   // if atom count has changed, update qsum and qsqsum
 
@@ -327,7 +290,8 @@ void PPPMDipoleSpin::compute(int eflag, int vflag)
   //   to fully sum contribution in their 3d bricks
   // remap from 3d decomposition to FFT decomposition
 
-  cg_dipole->reverse_comm(this,REVERSE_MU);
+  gc_dipole->reverse_comm(Grid3d::KSPACE,this,REVERSE_MU,4,sizeof(FFT_SCALAR),
+                          gc_buf1,gc_buf2,MPI_FFT_SCALAR);
   brick2fft_dipole();
 
   // compute potential gradient on my FFT grid and
@@ -340,13 +304,14 @@ void PPPMDipoleSpin::compute(int eflag, int vflag)
   // all procs communicate E-field values
   // to fill ghost cells surrounding their 3d bricks
 
-  cg_dipole->forward_comm(this,FORWARD_MU);
+  gc_dipole->forward_comm(Grid3d::KSPACE,this,FORWARD_MU,12,sizeof(FFT_SCALAR),
+                          gc_buf1,gc_buf2,MPI_FFT_SCALAR);
 
   // extra per-atom energy/virial communication
 
-  if (evflag_atom) {
-    cg_peratom_dipole->forward_comm(this,FORWARD_MU_PERATOM);
-  }
+  if (evflag_atom)
+    gc_dipole->forward_comm(Grid3d::KSPACE,this,FORWARD_MU_PERATOM,25,sizeof(FFT_SCALAR),
+                            gc_buf1,gc_buf2,MPI_FFT_SCALAR);
 
   // calculate the force on my particles
 
@@ -390,9 +355,9 @@ void PPPMDipoleSpin::compute(int eflag, int vflag)
 
     if (eflag_atom) {
       for (i = 0; i < nlocal; i++) {
-	spx = sp[i][0]*sp[i][3];
-	spy = sp[i][1]*sp[i][3];
-	spz = sp[i][2]*sp[i][3];
+        spx = sp[i][0]*sp[i][3];
+        spy = sp[i][1]*sp[i][3];
+        spz = sp[i][2]*sp[i][3];
         eatom[i] *= 0.5;
         eatom[i] -= (spx*spx + spy*spy + spz*spz)*2.0*g3/3.0/MY_PIS;
         eatom[i] *= spscale;
@@ -432,6 +397,8 @@ void PPPMDipoleSpin::make_rho_spin()
   memset(&(densityy_brick_dipole[nzlo_out][nylo_out][nxlo_out]),0,
          ngrid*sizeof(FFT_SCALAR));
   memset(&(densityz_brick_dipole[nzlo_out][nylo_out][nxlo_out]),0,
+         ngrid*sizeof(FFT_SCALAR));
+  memset(&(density_brick[nzlo_out][nylo_out][nxlo_out]),0,
          ngrid*sizeof(FFT_SCALAR));
 
   // loop over my charges, add their contribution to nearby grid points
@@ -552,11 +519,14 @@ void PPPMDipoleSpin::fieldforce_ik_spin()
     f[i][2] += spfactor*(vxz*spx + vyz*spy + vzz*spz);
 
     // store long-range mag. precessions
-    
+    // fm_i = (g_i/hbar) * B_i, so weight the interpolated field by the
+    // per-atom spin norm sp[i][3] (sign follows the dipole torque
+    // convention t = +mufactor*(mu x E) used in fieldforce_ik_dipole)
+
     const double spfactorh = mub2mu0hbinv * scale;
-    fm_long[i][0] += spfactorh*ex;
-    fm_long[i][1] += spfactorh*ey;
-    fm_long[i][2] += spfactorh*ez;
+    fm_long[i][0] += sp[i][3]*spfactorh*ex;
+    fm_long[i][1] += sp[i][3]*spfactorh*ey;
+    fm_long[i][2] += sp[i][3]*spfactorh*ez;
   }
 }
 
@@ -663,14 +633,12 @@ void PPPMDipoleSpin::slabcorr()
 {
   // compute local contribution to global spin moment
 
-  double **x = atom->x;
-  double zprd = domain->zprd;
-  int nlocal = atom->nlocal;
-
   double spin = 0.0;
   double **sp = atom->sp;
-  double spx,spy,spz;
-  for (int i = 0; i < nlocal; i++) { 
+  double spz;
+  int nlocal = atom->nlocal;
+
+  for (int i = 0; i < nlocal; i++) {
     spz = sp[i][2]*sp[i][3];
     spin += spz;
   }
@@ -681,8 +649,10 @@ void PPPMDipoleSpin::slabcorr()
   MPI_Allreduce(&spin,&spin_all,1,MPI_DOUBLE,MPI_SUM,world);
 
   // compute corrections
+  // the spin self term is E = (2pi/V) M_z^2 with M_z = sum sp_iz, which is
+  // consistent with the -4pi/V force/field acting on the spins below
 
-  const double e_slabcorr = MY_2PI*(spin_all*spin_all/12.0)/volume;
+  const double e_slabcorr = MY_2PI*(spin_all*spin_all)/volume;
   const double spscale = mub2mu0 * scale;
 
   if (eflag_global) energy += spscale * e_slabcorr;
@@ -690,7 +660,7 @@ void PPPMDipoleSpin::slabcorr()
   // per-atom energy
 
   if (eflag_atom) {
-    double efact = spscale * MY_2PI/volume/12.0;
+    double efact = spscale * MY_2PI/volume;
     for (int i = 0; i < nlocal; i++) {
       spz = sp[i][2]*sp[i][3];
       eatom[i] += efact * spz * spin_all;
@@ -698,11 +668,14 @@ void PPPMDipoleSpin::slabcorr()
   }
 
   // add on mag. force corrections
+  // fm_long is the precession vector, so use spscale2 (= mub2mu0hbinv)
+  // and weight by the per-atom spin norm sp[i][3]
 
-  double ffact = spscale * (-4.0*MY_PI/volume);
+  const double spscale2 = mub2mu0hbinv * scale;
+  double ffact = spscale2 * (-4.0*MY_PI/volume);
   double **fm_long = atom->fm_long;
   for (int i = 0; i < nlocal; i++) {
-    fm_long[i][2] += ffact * spin_all;
+    fm_long[i][2] += sp[i][3] * ffact * spin_all;
   }
 }
 
@@ -716,6 +689,11 @@ void PPPMDipoleSpin::spsum_spsq()
   const int nlocal = atom->nlocal;
 
   musum = musqsum = mu2 = 0.0;
+
+  // spin-only systems have no charge channel and qsum_qsq() is never
+  // called, but the inherited error estimates access these members
+
+  qsum = qsqsum = q2 = 0.0;
   if (atom->sp_flag) {
     double **sp = atom->sp;
     double spx, spy, spz;
@@ -731,15 +709,17 @@ void PPPMDipoleSpin::spsum_spsq()
       spsqsum_local += spx*spx + spy*spy + spz*spz;
     }
 
-    // store results into pppm_dipole quantities 
+    // store results into pppm_dipole quantities
 
     MPI_Allreduce(&spsum_local,&musum,1,MPI_DOUBLE,MPI_SUM,world);
     MPI_Allreduce(&spsqsum_local,&musqsum,1,MPI_DOUBLE,MPI_SUM,world);
 
-    //mu2 = musqsum * mub2mu0;
-    mu2 = musqsum;
+    // scale squared moment by the dipolar prefactor (analog of qqrd2e for
+    // charges/dipoles) so the g_ewald estimate and rms error are correct
+
+    mu2 = musqsum * mub2mu0;
   }
 
-  if (mu2 == 0 && comm->me == 0)
+  if (mu2 == 0)
     error->all(FLERR,"Using kspace solver PPPMDipoleSpin on system with no spins");
 }

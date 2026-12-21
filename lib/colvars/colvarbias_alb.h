@@ -2,7 +2,7 @@
 
 // This file is part of the Collective Variables module (Colvars).
 // The original version of Colvars and its updates are located at:
-// https://github.com/colvars/colvars
+// https://github.com/Colvars/colvars
 // Please update all Colvars source files before making any changes.
 // If you wish to distribute your changes, please submit them to the
 // Colvars repository at GitHub.
@@ -17,8 +17,7 @@
 class colvarbias_alb : public colvarbias {
 
 public:
-
-  colvarbias_alb(char const *key);
+  colvarbias_alb(colvarmodule *cvmodule_in, char const *key);
   virtual ~colvarbias_alb();
   virtual int init(std::string const &conf);
   virtual int update();

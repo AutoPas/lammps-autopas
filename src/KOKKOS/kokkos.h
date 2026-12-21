@@ -1,7 +1,8 @@
+// clang-format off
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -26,36 +27,82 @@ class KokkosLMP : protected Pointers {
   int neighflag;
   int neighflag_qeq;
   int neighflag_qeq_set;
-  int exchange_comm_classic;
-  int forward_comm_classic;
-  int reverse_comm_classic;
+  int exchange_comm_legacy;
+  int forward_comm_legacy;
+  int reverse_comm_legacy;
+  int forward_pair_comm_legacy;
+  int reverse_pair_comm_legacy;
+  int forward_fix_comm_legacy;
+  int reverse_fix_comm_legacy;
+  int forward_compute_comm_legacy;
+  int sort_legacy;
+  int atom_map_legacy;
   int exchange_comm_on_host;
   int forward_comm_on_host;
   int reverse_comm_on_host;
   int exchange_comm_changed;
   int forward_comm_changed;
   int reverse_comm_changed;
+  int forward_pair_comm_changed;
+  int reverse_pair_comm_changed;
+  int forward_fix_comm_changed;
+  int reverse_fix_comm_changed;
+  int forward_compute_comm_changed;
+  int sort_changed;
+  int atom_map_changed;
   int nthreads,ngpus;
-  int numa;
+  int kk_fp32;
   int auto_sync;
-  int cuda_aware_flag;
+  int gpu_aware_flag;
   int neigh_thread;
   int neigh_thread_set;
+  int neigh_transpose;
   int newtonflag;
+  int allow_overlap;
   double binsize;
+  int threads_per_atom;
+  int threads_per_atom_set;
+  int pair_team_size;
+  int pair_team_size_set;
+  int nbin_atoms_per_bin;
+  int nbin_atoms_per_bin_set;
+  int nbor_chunk_size;
+  int nbor_chunk_size_set;
+  int bond_chunk_size;
+  int bond_chunk_size_set;
+  int autotuning;
+  int perf_nsamples;
+  int perf_mode;
+  double perf_rel_tol;
+
+  static int is_finalized;
+  static int init_ngpus;
 
   KokkosLMP(class LAMMPS *, int, char **);
-  ~KokkosLMP();
+
+  static void initialize(const Kokkos::InitializationSettings&, Error *);
+  static void finalize();
   void accelerator(int, char **);
-  int neigh_count(int);
+  void newton_check();
+  void respa_check();
+  bigint neigh_count(int);
+
+  // warn (on rank 0) when a KOKKOS-enabled style relies on an internal helper
+  // compute that is not itself a KOKKOS style, which forces a host/device sync
+  // every step.  Detected via the compute's kokkosable member.  No-op when the
+  // compute is null or already kokkosable.
+  static void warn_nonkokkos_compute(class LAMMPS *, const std::string &parentstyle,
+                                     class Compute *, const std::string &role);
 
   template<class DeviceType>
-  int need_dup()
+  int need_dup(int qeq_flag = 0)
   {
     int value = 0;
+    int neighflag = this->neighflag;
+    if (qeq_flag) neighflag = this->neighflag_qeq;
 
     if (neighflag == HALFTHREAD)
-      value = NeedDup<HALFTHREAD,DeviceType>::value;
+      value = std::is_same_v<NeedDup_v<HALFTHREAD,DeviceType>,Kokkos::Experimental::ScatterDuplicated>;
 
     return value;
   }
@@ -68,32 +115,3 @@ class KokkosLMP : protected Pointers {
 
 #endif
 
-/* ERROR/WARNING messages:
-
-E: Invalid Kokkos command-line args
-
-Self-explanatory.  See Section 2.7 of the manual for details.
-
-E: GPUs are requested but Kokkos has not been compiled for CUDA
-
-Recompile Kokkos with CUDA support to use GPUs.
-
-E: Kokkos has been compiled for CUDA but no GPUs are requested
-
-One or more GPUs must be used when Kokkos is compiled for CUDA.
-
-E: Illegal ... command
-
-Self-explanatory.  Check the input script syntax and compare to the
-documentation for the command.  You can use -echo screen as a
-command-line option when running LAMMPS to see the offending line.
-
-U: Must use Kokkos half/thread or full neighbor list with threads or GPUs
-
-Using Kokkos half-neighbor lists with threading is not allowed.
-
-E: Must use KOKKOS package option 'neigh full' with 'neigh/thread on'
-
-The 'neigh/thread on' option requires a full neighbor list
-
-*/

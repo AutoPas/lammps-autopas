@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -23,7 +24,7 @@ using namespace FixConst;
 /* ---------------------------------------------------------------------- */
 
 FixNVEAsphereNoforce::FixNVEAsphereNoforce(LAMMPS *lmp, int narg, char **arg) :
-  FixNVENoforce(lmp, narg, arg)
+    FixNVENoforce(lmp, narg, arg), avec(nullptr)
 {
   if (narg != 3) error->all(FLERR,"Illegal fix nve/asphere/noforce command");
 
@@ -36,7 +37,7 @@ void FixNVEAsphereNoforce::init()
 {
   // error check
 
-  avec = (AtomVecEllipsoid *) atom->style_match("ellipsoid");
+  avec = dynamic_cast<AtomVecEllipsoid *>(atom->style_match("ellipsoid"));
   if (!atom->ellipsoid_flag)
     error->all(FLERR,"Fix nve/asphere/noforce requires atom style ellipsoid");
 
@@ -58,10 +59,15 @@ void FixNVEAsphereNoforce::init()
 
 /* ---------------------------------------------------------------------- */
 
-void FixNVEAsphereNoforce::initial_integrate(int /*vflag*/)
+template <bool is_super>
+void FixNVEAsphereNoforce::initial_integrate_templated()
 {
-  AtomVecEllipsoid::Bonus *bonus;
-  if (avec) bonus = avec->bonus;
+  AtomVecEllipsoid::Bonus *bonus = nullptr;
+  AtomVecEllipsoid::BonusSuper *bonus_super = nullptr;
+  if (avec) {
+    if (is_super) bonus_super = avec->bonus_super;
+    else bonus = avec->bonus;
+  }
   double **x = atom->x;
   double **v = atom->v;
   double **angmom = atom->angmom;
@@ -71,8 +77,8 @@ void FixNVEAsphereNoforce::initial_integrate(int /*vflag*/)
   int nlocal = atom->nlocal;
   if (igroup == atom->firstgroup) nlocal = atom->nfirst;
 
-  double *shape,*quat;
-  double inertia[3],omega[3];
+  double *shape,*quat, *inertia;
+  double inertia_to_compute[3],omega[3];
 
   // update positions and quaternions for all particles
 
@@ -85,13 +91,18 @@ void FixNVEAsphereNoforce::initial_integrate(int /*vflag*/)
 
       // principal moments of inertia
 
-      shape = bonus[ellipsoid[i]].shape;
-      quat = bonus[ellipsoid[i]].quat;
+      if (is_super) {
+        quat = bonus_super[ellipsoid[i]].quat;
+        inertia = bonus_super[ellipsoid[i]].inertia;
+      } else {
+        shape = bonus[ellipsoid[i]].shape;
+        quat = bonus[ellipsoid[i]].quat;
+        inertia = inertia_to_compute;
 
-      inertia[0] = rmass[i] * (shape[1]*shape[1]+shape[2]*shape[2]) / 5.0;
-      inertia[1] = rmass[i] * (shape[0]*shape[0]+shape[2]*shape[2]) / 5.0;
-      inertia[2] = rmass[i] * (shape[0]*shape[0]+shape[1]*shape[1]) / 5.0;
-
+        inertia[0] = rmass[i] * (shape[1]*shape[1]+shape[2]*shape[2]) / 5.0;
+        inertia[1] = rmass[i] * (shape[0]*shape[0]+shape[2]*shape[2]) / 5.0;
+        inertia[2] = rmass[i] * (shape[0]*shape[0]+shape[1]*shape[1]) / 5.0;
+      }
       // compute omega at 1/2 step from angmom at 1/2 step and current q
       // update quaternion a full step via Richardson iteration
       // returns new normalized quaternion
@@ -100,4 +111,11 @@ void FixNVEAsphereNoforce::initial_integrate(int /*vflag*/)
       MathExtra::richardson(quat,angmom[i],omega,inertia,dtq);
     }
   }
+}
+/* ---------------------------------------------------------------------- */
+
+void FixNVEAsphereNoforce::initial_integrate(int /*vflag*/)
+{
+  if (atom->superellipsoid_flag) initial_integrate_templated<true>();
+  else initial_integrate_templated<false>();
 }

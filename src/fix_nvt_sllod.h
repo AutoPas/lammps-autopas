@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   www.cs.sandia.gov/~sjplimp/lammps.html
-   Steve Plimpton, sjplimp@sandia.gov, Sandia National Laboratories
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,9 +12,9 @@
 ------------------------------------------------------------------------- */
 
 #ifdef FIX_CLASS
-
-FixStyle(nvt/sllod,FixNVTSllod)
-
+// clang-format off
+FixStyle(nvt/sllod,FixNVTSllod);
+// clang-format on
 #else
 
 #ifndef LMP_FIX_NVT_SLLOD_H
@@ -27,41 +27,26 @@ namespace LAMMPS_NS {
 class FixNVTSllod : public FixNH {
  public:
   FixNVTSllod(class LAMMPS *, int, char **);
-  ~FixNVTSllod() {}
-  void init();
+
+  void init() override;
+  int pack_restart_data(double *list) override;
+  void restart(char *buf) override;
+  int modify_param(int narg, char **arg) override;
 
  private:
   int nondeformbias;
+  int psllod_flag;      // 0 for SLLOD, 1 for p-SLLOD
+  int peculiar_flag;    // 0 for lab frame, 1 for peculiar
+  int kick_flag;        // 0 for no initial velocity kick, 1 for kick
+  enum { REVERSIBLE, LEGACY } integrator;
 
-  void nh_v_temp();
+ protected:
+  void nh_v_temp() override;
+  void nve_x() override;
+  int size_restart_global() override;
 };
 
-}
+}    // namespace LAMMPS_NS
 
 #endif
 #endif
-
-/* ERROR/WARNING messages:
-
-E: Temperature control must be used with fix nvt/sllod
-
-Self-explanatory.
-
-E: Pressure control can not be used with fix nvt/sllod
-
-Self-explanatory.
-
-E: Temperature for fix nvt/sllod does not have a bias
-
-The specified compute must compute temperature with a bias.
-
-E: Using fix nvt/sllod with inconsistent fix deform remap option
-
-Fix nvt/sllod requires that deforming atoms have a velocity profile
-provided by "remap v" as a fix deform option.
-
-E: Using fix nvt/sllod with no fix deform defined
-
-Self-explanatory.
-
-*/

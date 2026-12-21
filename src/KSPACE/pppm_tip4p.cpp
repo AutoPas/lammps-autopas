@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,26 +17,20 @@
 ------------------------------------------------------------------------- */
 
 #include "pppm_tip4p.h"
-#include <mpi.h>
-#include <cmath>
+
 #include "atom.h"
 #include "domain.h"
 #include "force.h"
 #include "error.h"
 #include "math_const.h"
 
+#include <cmath>
+
 using namespace LAMMPS_NS;
 using namespace MathConst;
 
-#define OFFSET 16384
-
-#ifdef FFT_SINGLE
-#define ZEROF 0.0f
-#define ONEF  1.0f
-#else
-#define ZEROF 0.0
-#define ONEF  1.0
-#endif
+static constexpr FFT_SCALAR ZEROF = 0.0;
+static constexpr int OFFSET = 16384;
 
 /* ---------------------------------------------------------------------- */
 
@@ -55,6 +50,12 @@ void PPPMTIP4P::init()
     error->all(FLERR,"Kspace style pppm/tip4p requires newton on");
 
   PPPM::init();
+
+  // slab correction is not (yet) supported for triclinic boxes with pppm/tip4p:
+  // the TIP4P M-site reconstruction in find_M() assumes lamda coordinates.
+
+  if (domain->triclinic && slabflag)
+    error->all(FLERR,"Cannot (yet) use pppm/tip4p with triclinic box and slab correction");
 }
 
 /* ----------------------------------------------------------------------
@@ -73,7 +74,7 @@ void PPPMTIP4P::particle_map()
   int nlocal = atom->nlocal;
 
   if (!std::isfinite(boxlo[0]) || !std::isfinite(boxlo[1]) || !std::isfinite(boxlo[2]))
-    error->one(FLERR,"Non-numeric box dimensions - simulation unstable");
+    error->one(FLERR,"Non-numeric box dimensions - simulation unstable" + utils::errorurl(6));
 
   int flag = 0;
   for (int i = 0; i < nlocal; i++) {
@@ -103,7 +104,7 @@ void PPPMTIP4P::particle_map()
 
   int flag_all;
   MPI_Allreduce(&flag,&flag_all,1,MPI_INT,MPI_SUM,world);
-  if (flag_all) error->all(FLERR,"Out of range atoms - cannot compute PPPM");
+  if (flag_all) error->all(FLERR, Error::NOLASTLINE, "Out of range atoms - cannot compute PPPM" + utils::errorurl(4));
 }
 
 /* ----------------------------------------------------------------------
@@ -322,12 +323,11 @@ void PPPMTIP4P::fieldforce_ad()
         }
       }
     }
-
     ekx *= hx_inv;
     eky *= hy_inv;
     ekz *= hz_inv;
 
-    // convert E-field to force and substract self forces
+    // convert E-field to force and subtract self forces
 
     const double qfactor = qqrd2e * scale;
 
@@ -477,6 +477,104 @@ void PPPMTIP4P::fieldforce_peratom()
   }
 }
 
+
+/* ----------------------------------------------------------------------
+  Fix handling of TIP4P dipole compared to PPPMDisp::slabcorr
+------------------------------------------------------------------------- */
+
+static constexpr double SMALL = 0.00001;
+
+void PPPMTIP4P::slabcorr()
+{
+  // compute local contribution to global dipole moment
+
+  double *q = atom->q;
+  double **x = atom->x;
+  double zprd_slab = domain->zprd*slab_volfactor;
+  int nlocal = atom->nlocal;
+  int *type = atom->type;
+  double *xi, xM[3]; int iH1, iH2;  //for TIP4P virtual site
+
+  // sum local contributions to get global dipole moment
+  double dipole = 0.0;
+  for (int i = 0; i < nlocal; i++) {
+    if (type[i] == typeO) {
+      find_M(i,iH1,iH2,xM);
+      xi = xM;
+    } else xi = x[i];
+    dipole += q[i]*xi[2];
+  }
+
+  double dipole_all;
+  MPI_Allreduce(&dipole,&dipole_all,1,MPI_DOUBLE,MPI_SUM,world);
+
+  // need to make non-neutral systems and/or
+  //  per-atom energy translationally invariant
+
+  double dipole_r2 = 0.0;
+  if (eflag_atom || fabs(qsum) > SMALL) {
+    for (int i = 0; i < nlocal; i++) {
+      if (type[i] == typeO) {
+        find_M(i,iH1,iH2,xM);
+        xi = xM;
+      } else xi = x[i];
+      dipole_r2 += q[i]*xi[2]*xi[2];
+    }
+
+    // sum local contributions
+
+    double tmp;
+    MPI_Allreduce(&dipole_r2,&tmp,1,MPI_DOUBLE,MPI_SUM,world);
+    dipole_r2 = tmp;
+  }
+
+  // compute corrections
+
+  const double e_slabcorr = MY_2PI*(dipole_all*dipole_all -
+    qsum*dipole_r2 - qsum*qsum*zprd_slab*zprd_slab/12.0)/volume;
+  const double qscale = force->qqrd2e * scale;
+
+  if (eflag_global) energy += qscale * e_slabcorr;
+
+  // per-atom energy. for O atoms evaluate at the M site and redistribute
+  // (1-alpha) : alpha/2 : alpha/2 onto O, H1, H2 like fieldforce_peratom()
+
+  if (eflag_atom) {
+    double efact = qscale * MY_2PI/volume;
+    for (int i = 0; i < nlocal; i++) {
+      if (type[i] == typeO) {
+        find_M(i,iH1,iH2,xM);
+        const double e_pa = efact * q[i]*(xM[2]*dipole_all - 0.5*(dipole_r2 +
+          qsum*xM[2]*xM[2]) - qsum*zprd_slab*zprd_slab/12.0);
+        eatom[i] += e_pa*(1 - alpha);
+        eatom[iH1] += e_pa*alpha*0.5;
+        eatom[iH2] += e_pa*alpha*0.5;
+      } else {
+        eatom[i] += efact * q[i]*(x[i][2]*dipole_all - 0.5*(dipole_r2 +
+          qsum*x[i][2]*x[i][2]) - qsum*zprd_slab*zprd_slab/12.0);
+      }
+    }
+  }
+
+  // add on force corrections. the force on the M site charge is
+  // evaluated at the M site and redistributed onto O, H1, H2
+
+  double ffact = qscale * (-4.0*MY_PI/volume);
+  double **f = atom->f;
+
+  for (int i = 0; i < nlocal; i++) {
+    if (type[i] == typeO) {
+      find_M(i,iH1,iH2,xM);
+      const double fzi_corr = ffact * q[i]*(dipole_all - qsum*xM[2]);
+      f[i][2] += fzi_corr*(1 - alpha);
+      f[iH1][2] += 0.5*alpha*fzi_corr;
+      f[iH2][2] += 0.5*alpha*fzi_corr;
+    } else {
+      f[i][2] += ffact * q[i]*(dipole_all - qsum*x[i][2]);
+    }
+  }
+}
+
 /* ----------------------------------------------------------------------
    find 2 H atoms bonded to O atom i
    compute position xM of fictitious charge site for O atom
@@ -500,11 +598,18 @@ void PPPMTIP4P::find_M(int i, int &iH1, int &iH2, double *xM)
     // since local atoms are in lambda coordinates, but ghosts are not.
 
     int *sametag = atom->sametag;
-    double xo[3],xh1[3],xh2[3];
+    double xo[3],xh1[3],xh2[3],xm[3];
+    const int nlocal = atom->nlocal;
 
-    domain->lamda2x(x[i],xo);
-    domain->lamda2x(x[iH1],xh1);
-    domain->lamda2x(x[iH2],xh2);
+    for (int ii = 0; ii < 3; ++ii) {
+      xo[ii] = x[i][ii];
+      xh1[ii] = x[iH1][ii];
+      xh2[ii] = x[iH2][ii];
+    }
+
+    if (i < nlocal) domain->lamda2x(x[i],xo);
+    if (iH1 < nlocal) domain->lamda2x(x[iH1],xh1);
+    if (iH2 < nlocal) domain->lamda2x(x[iH2],xh2);
 
     double delx = xo[0] - xh1[0];
     double dely = xo[1] - xh1[1];
@@ -512,6 +617,8 @@ void PPPMTIP4P::find_M(int i, int &iH1, int &iH2, double *xM)
     double rsqmin = delx*delx + dely*dely + delz*delz;
     double rsq;
     int closest = iH1;
+
+    // no need to run lamda2x() here -> ghost atoms
 
     while (sametag[iH1] >= 0) {
       iH1 = sametag[iH1];
@@ -561,13 +668,13 @@ void PPPMTIP4P::find_M(int i, int &iH1, int &iH2, double *xM)
     double dely2 = xh2[1] - xo[1];
     double delz2 = xh2[2] - xo[2];
 
-    xM[0] = xo[0] + alpha * 0.5 * (delx1 + delx2);
-    xM[1] = xo[1] + alpha * 0.5 * (dely1 + dely2);
-    xM[2] = xo[2] + alpha * 0.5 * (delz1 + delz2);
+    xm[0] = xo[0] + alpha * 0.5 * (delx1 + delx2);
+    xm[1] = xo[1] + alpha * 0.5 * (dely1 + dely2);
+    xm[2] = xo[2] + alpha * 0.5 * (delz1 + delz2);
 
     // ... and convert M to lamda space for PPPM
 
-    domain->x2lamda(xM,xM);
+    domain->x2lamda(xm,xM);
 
   } else {
 

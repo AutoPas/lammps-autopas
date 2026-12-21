@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,48 +13,50 @@
 ------------------------------------------------------------------------- */
 
 /* ----------------------------------------------------------------------
-   Contributing author: Dominik Wójt (Wroclaw University of Technology)
+   Contributing author: Dominik Wojt (Wroclaw University of Technology)
      based on pair_airebo by Ase Henry (MIT)
 ------------------------------------------------------------------------- */
 
 #include "pair_lcbop.h"
-#include <mpi.h>
+
+#include "atom.h"
+#include "comm.h"
+#include "error.h"
+#include "force.h"
+#include "info.h"
+#include "memory.h"
+#include "my_page.h"
+#include "neigh_list.h"
+#include "neighbor.h"
+#include "potential_file_reader.h"
+
 #include <cmath>
 #include <cstring>
-#include "atom.h"
-#include "force.h"
-#include "comm.h"
-#include "neighbor.h"
-#include "neigh_list.h"
-#include "neigh_request.h"
-#include "my_page.h"
-#include "memory.h"
-#include "error.h"
 
 using namespace LAMMPS_NS;
 
-#define MAXLINE 1024
-#define TOL 1.0e-9
-#define PGDELTA 1
+static constexpr double TOL = 1.0e-9;
+static constexpr int PGDELTA = 1;
 
 /* ---------------------------------------------------------------------- */
 
-PairLCBOP::PairLCBOP(LAMMPS *lmp) : Pair(lmp)
+PairLCBOP::PairLCBOP(LAMMPS *lmp) : Pair(lmp), pages(nullptr)
 {
   single_enable = 0;
   restartinfo = 0;
   one_coeff = 1;
   manybody_flag = 1;
+  centroidstressflag = CENTROID_NOTAVAIL;
   ghostneigh = 1;
 
   maxlocal = 0;
-  SR_numneigh = NULL;
-  SR_firstneigh = NULL;
-  ipage = NULL;
+  SR_numneigh = nullptr;
+  SR_firstneigh = nullptr;
+  ipage = nullptr;
   pgsize = oneatom = 0;
 
-  N = NULL;
-  M = NULL;
+  N = nullptr;
+  M = nullptr;
 }
 
 /* ----------------------------------------------------------------------
@@ -64,7 +67,7 @@ PairLCBOP::~PairLCBOP()
 {
   memory->destroy(SR_numneigh);
   memory->sfree(SR_firstneigh);
-  delete [] ipage;
+  delete[] ipage;
   memory->destroy(N);
   memory->destroy(M);
 
@@ -72,8 +75,6 @@ PairLCBOP::~PairLCBOP()
     memory->destroy(setflag);
     memory->destroy(cutsq);
     memory->destroy(cutghost);
-
-    delete [] map;
   }
 }
 
@@ -115,7 +116,7 @@ void PairLCBOP::allocate()
 ------------------------------------------------------------------------- */
 
 void PairLCBOP::settings(int narg, char **/*arg*/) {
-  if (narg != 0 ) error->all(FLERR,"Illegal pair_style command");
+  if (narg != 0) error->all(FLERR,"Illegal pair_style command");
 }
 
 /* ----------------------------------------------------------------------
@@ -126,48 +127,17 @@ void PairLCBOP::coeff(int narg, char **arg)
 {
   if (!allocated) allocate();
 
-  if (narg != 3 + atom->ntypes)
-    error->all(FLERR,"Incorrect args for pair coefficients");
+  map_element2type(narg-3,arg+3);
 
-  // insure I,J args are * *
+  // only element "C" is allowed
 
-  if (strcmp(arg[0],"*") != 0 || strcmp(arg[1],"*") != 0)
-    error->all(FLERR,"Incorrect args for pair coefficients");
-
-  // read args that map atom types to C and NULL
-  // map[i] = which element (0 for C) the Ith atom type is, -1 if NULL
-
-  for (int i = 3; i < narg; i++) {
-    if (strcmp(arg[i],"NULL") == 0) {
-      map[i-2] = -1;
-    } else if (strcmp(arg[i],"C") == 0) {
-      map[i-2] = 0;
-    } else error->all(FLERR,"Incorrect args for pair coefficients");
-  }
+  if ((nelements != 1) || (strcmp(elements[0],"C") != 0))
+      error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
 
   // read potential file and initialize fitting splines
 
   read_file(arg[2]);
   spline_init();
-
-  // clear setflag since coeff() called once with I,J = * *
-
-  int n = atom->ntypes;
-  for (int i = 1; i <= n; i++)
-    for (int j = i; j <= n; j++)
-      setflag[i][j] = 0;
-
-  // set setflag i,j for type pairs where both are mapped to elements
-
-  int count = 0;
-  for (int i = 1; i <= n; i++)
-    for (int j = i; j <= n; j++)
-      if (map[i] >= 0 && map[j] >= 0) {
-        setflag[i][j] = 1;
-        count++;
-      }
-
-  if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients");
 }
 
 /* ----------------------------------------------------------------------
@@ -183,21 +153,18 @@ void PairLCBOP::init_style()
 
   // need a full neighbor list, including neighbors of ghosts
 
-  int irequest = neighbor->request(this,instance_me);
-  neighbor->requests[irequest]->half = 0;
-  neighbor->requests[irequest]->full = 1;
-  neighbor->requests[irequest]->ghost = 1;
+  neighbor->add_request(this, NeighConst::REQ_FULL | NeighConst::REQ_GHOST);
 
   // local SR neighbor list
   // create pages if first time or if neighbor pgsize/oneatom has changed
 
   int create = 0;
-  if (ipage == NULL) create = 1;
+  if (ipage == nullptr) create = 1;
   if (pgsize != neighbor->pgsize) create = 1;
   if (oneatom != neighbor->oneatom) create = 1;
 
   if (create) {
-    delete [] ipage;
+    delete[] ipage;
     pgsize = neighbor->pgsize;
     oneatom = neighbor->oneatom;
 
@@ -214,7 +181,9 @@ void PairLCBOP::init_style()
 
 double PairLCBOP::init_one(int i, int j)
 {
-  if (setflag[i][j] == 0) error->all(FLERR,"All pair coeffs are not set");
+  if (setflag[i][j] == 0)
+    error->all(FLERR, Error::NOLASTLINE,
+               "All pair coeffs are not set. Status\n" + Info::get_pair_coeff_status(lmp));
 
   // cut3rebo = 3 SR distances
 
@@ -255,7 +224,7 @@ void PairLCBOP::SR_neigh()
 
   double **x = atom->x;
 
-  if (atom->nmax > maxlocal) {  // ensure ther is enough space
+  if (atom->nmax > maxlocal) {  // ensure there is enough space
     maxlocal = atom->nmax;      // for atoms and ghosts allocated
     memory->destroy(SR_numneigh);
     memory->sfree(SR_firstneigh);
@@ -309,7 +278,7 @@ void PairLCBOP::SR_neigh()
     SR_numneigh[i] = n;
     ipage->vgot(n);
     if (ipage->status())
-      error->one(FLERR,"Neighbor list overflow, boost neigh_modify one");
+      error->one(FLERR, Error::NOLASTLINE, "Neighbor list overflow, boost neigh_modify one" + utils::errorurl(36));
   }
 
   // calculate M_i
@@ -416,7 +385,7 @@ void PairLCBOP::FSR(int eflag, int /*vflag*/)
       del[0] = delx;
       del[1] = dely;
       del[2] = delz;
-      Bij = bondorder(i,j,del,rijmag,VA,f,vflag_atom);
+      Bij = bondorder(i,j,del,rijmag,VA,f);
       dVAdi = Bij*dVA;
 
       // F = (dVRdi+dVAdi)*(-grad rijmag)
@@ -432,8 +401,7 @@ void PairLCBOP::FSR(int eflag, int /*vflag*/)
 
       double evdwl=0.0;
       if (eflag) evdwl = VR - Bij*VA;
-      if (evflag) ev_tally(i,j,nlocal,newton_pair,
-        evdwl,0.0,fpair,delx,dely,delz);
+      if (evflag) ev_tally(i,j,nlocal,newton_pair,evdwl,0.0,fpair,delx,dely,delz);
     }
   }
 }
@@ -523,8 +491,7 @@ void PairLCBOP::FLR(int eflag, int /*vflag*/)
 
       double evdwl=0.0;
       if (eflag) evdwl = V;
-      if (evflag) ev_tally(i,j,nlocal,newton_pair,
-        evdwl,0.0,fpair,delx,dely,delz);
+      if (evflag) ev_tally(i,j,nlocal,newton_pair,evdwl,0.0,fpair,delx,dely,delz);
     }
   }
 }
@@ -533,12 +500,12 @@ void PairLCBOP::FLR(int eflag, int /*vflag*/)
    forces for Nij and Mij
 ------------------------------------------------------------------------- */
 
-void PairLCBOP::FNij( int i, int j, double factor, double **f, int vflag_atom ) {
+void PairLCBOP::FNij( int i, int j, double factor, double **f) {
   int atomi = i;
   int atomj = j;
   int *SR_neighs = SR_firstneigh[i];
   double **x = atom->x;
-  for( int k=0; k<SR_numneigh[i]; k++ ) {
+  for (int k=0; k<SR_numneigh[i]; k++) {
     int atomk = SR_neighs[k];
     if (atomk != atomj) {
       double rik[3];
@@ -562,7 +529,7 @@ void PairLCBOP::FNij( int i, int j, double factor, double **f, int vflag_atom ) 
         f[atomk][1] -= rik[1]*fpair;
         f[atomk][2] -= rik[2]*fpair;
 
-        if (vflag_atom) v_tally2(atomi,atomk,fpair,rik);
+        if (vflag_either) v_tally2(atomi,atomk,fpair,rik);
       }
     }
   }
@@ -570,12 +537,12 @@ void PairLCBOP::FNij( int i, int j, double factor, double **f, int vflag_atom ) 
 
 /* ---------------------------------------------------------------------- */
 
-void PairLCBOP::FMij( int i, int j, double factor, double **f, int vflag_atom ) {
+void PairLCBOP::FMij( int i, int j, double factor, double **f) {
   int atomi = i;
   int atomj = j;
   int *SR_neighs = SR_firstneigh[i];
   double **x = atom->x;
-  for( int k=0; k<SR_numneigh[i]; k++ ) {
+  for (int k=0; k<SR_numneigh[i]; k++) {
     int atomk = SR_neighs[k];
     if (atomk != atomj) {
       double rik[3];
@@ -585,8 +552,7 @@ void PairLCBOP::FMij( int i, int j, double factor, double **f, int vflag_atom ) 
       double rikmag = sqrt((rik[0]*rik[0])+(rik[1]*rik[1])+(rik[2]*rik[2]));
       double df_c_ik;
       double f_c_ik = f_c( rikmag, r_1, r_2, &df_c_ik );
-      double Nki = N[k]-(f_c_ik);
-//      double Mij = M[i] - f_c_ij*( 1-f_c(Nji, 2,3,&dummy) );
+      double Nki = N[k]-f_c_ik;
       double dF=0;
       double Fx = 1-f_c_LR(Nki, 2,3,&dF);
       dF = -dF;
@@ -603,12 +569,12 @@ void PairLCBOP::FMij( int i, int j, double factor, double **f, int vflag_atom ) 
         f[atomk][0] -= rik[0]*fpair;
         f[atomk][1] -= rik[1]*fpair;
         f[atomk][2] -= rik[2]*fpair;
-        if (vflag_atom) v_tally2(atomi,atomk,fpair,rik);
+        if (vflag_either) v_tally2(atomi,atomk,fpair,rik);
       }
 
       if (dF > TOL) {
         double factor2 = factor*f_c_ik*dF;
-        FNij( atomk, atomi, factor2, f, vflag_atom );
+        FNij(atomk, atomi, factor2, f);
       }
     }
   }
@@ -618,17 +584,15 @@ void PairLCBOP::FMij( int i, int j, double factor, double **f, int vflag_atom ) 
    Bij function
 ------------------------------------------------------------------------- */
 
-double PairLCBOP::bondorder(int i, int j, double rij[3],
-    double rijmag, double VA,
-    double **f, int vflag_atom)
+double PairLCBOP::bondorder(int i, int j, double rij[3],double rijmag, double VA,double **f)
 {
 
   double bij, bji;
   /* bij & bji */{
     double rji[3];
     rji[0] = -rij[0]; rji[1] = -rij[1]; rji[2] = -rij[2];
-    bij = b(i,j,rij,rijmag,VA,f,vflag_atom);
-    bji = b(j,i,rji,rijmag,VA,f,vflag_atom);
+    bij = b(i,j,rij,rijmag,VA,f);
+    bji = b(j,i,rji,rijmag,VA,f);
   }
 
   double Fij_conj;
@@ -636,15 +600,14 @@ double PairLCBOP::bondorder(int i, int j, double rij[3],
     double dummy;
 
     double df_c_ij;
-    double f_c_ij = f_c( rijmag, r_1, r_2, &df_c_ij );
-    double Nij = MIN( 3, N[i]-(f_c_ij) );
-    double Nji = MIN( 3, N[j]-(f_c_ij) );
+    double f_c_ij = f_c(rijmag, r_1, r_2, &df_c_ij);
+    double Nij = MIN(3,N[i]-f_c_ij);
+    double Nji = MIN(3,N[j]-f_c_ij);
 
-    // F(xij) = 1-f_c(Nji, 2,3,&dummy)
-    double Mij = M[i] - f_c_ij*( 1-f_c(Nji, 2,3,&dummy) );
-    double Mji = M[j] - f_c_ij*( 1-f_c(Nij, 2,3,&dummy) );
-    Mij = MIN( Mij, 3 );
-    Mji = MIN( Mji, 3 );
+    double Mij = M[i] - f_c_ij*(1-f_c(Nji,2,3,&dummy));
+    double Mji = M[j] - f_c_ij*(1-f_c(Nij,2,3,&dummy));
+    Mij = MIN(Mij,3);
+    Mji = MIN(Mji,3);
 
     double Nij_el, dNij_el_dNij, dNij_el_dMij;
     double Nji_el, dNji_el_dNji, dNji_el_dMji;
@@ -657,8 +620,8 @@ double PairLCBOP::bondorder(int i, int j, double rij[3],
       Nji_el = num_Nji_el / den_Nji_el;
       dNij_el_dNij = -Nij_el/den_Nij_el;
       dNji_el_dNji = -Nji_el/den_Nji_el;
-      dNij_el_dMij = ( -1 + Nij_el ) /den_Nij_el;
-      dNji_el_dMji = ( -1 + Nji_el ) /den_Nji_el;
+      dNij_el_dMij = (-1 + Nij_el) /den_Nij_el;
+      dNji_el_dMji = (-1 + Nji_el) /den_Nji_el;
     }
 
     double Nconj;
@@ -693,31 +656,30 @@ double PairLCBOP::bondorder(int i, int j, double rij[3],
     }
 
     double dF_dNij, dF_dNji, dF_dNconj;
-    Fij_conj = F_conj( Nij, Nji, Nconj, &dF_dNij, &dF_dNji, &dF_dNconj );
+    Fij_conj = F_conj(Nij, Nji, Nconj, &dF_dNij, &dF_dNji, &dF_dNconj);
 
     /*forces for Nij*/
     if (3-Nij > TOL) {
-      double factor = -VA*0.5*( dF_dNij + dF_dNconj*( dNconj_dNij + dNconj_dNel*dNij_el_dNij ) );
-      FNij( i, j, factor, f, vflag_atom );
+      double factor = -VA*0.5*(dF_dNij + dF_dNconj*(dNconj_dNij + dNconj_dNel*dNij_el_dNij));
+      FNij(i, j, factor, f);
     }
     /*forces for Nji*/
     if (3-Nji > TOL) {
-      double factor = -VA*0.5*( dF_dNji + dF_dNconj*( dNconj_dNji + dNconj_dNel*dNji_el_dNji ) );
-      FNij( j, i, factor, f, vflag_atom );
+      double factor = -VA*0.5*(dF_dNji + dF_dNconj*(dNconj_dNji + dNconj_dNel*dNji_el_dNji));
+      FNij(j, i, factor, f);
     }
     /*forces for Mij*/
     if (3-Mij > TOL) {
-      double factor = -VA*0.5*( dF_dNconj*dNconj_dNel*dNij_el_dMij );
-      FMij( i, j, factor, f, vflag_atom );
+      double factor = -VA*0.5*(dF_dNconj*dNconj_dNel*dNij_el_dMij);
+      FMij(i, j, factor, f);
     }
     if (3-Mji > TOL) {
-      double factor = -VA*0.5*( dF_dNconj*dNconj_dNel*dNji_el_dMji );
-      FMij( j, i, factor, f, vflag_atom );
+      double factor = -VA*0.5*(dF_dNconj*dNconj_dNel*dNji_el_dMji);
+      FMij(j,i,factor,f);
     }
   }
 
-
-  double Bij = 0.5*( bij + bji + Fij_conj );
+  double Bij = 0.5*(bij + bji + Fij_conj);
   return Bij;
 }
 
@@ -725,9 +687,7 @@ double PairLCBOP::bondorder(int i, int j, double rij[3],
   bij function
 ------------------------------------------------------------------------- */
 
-double PairLCBOP::b(int i, int j, double rij[3],
-                 double rijmag, double VA,
-                 double **f, int vflag_atom) {
+double PairLCBOP::b(int i, int j, double rij[3], double rijmag, double VA, double **f) {
   int *SR_neighs = SR_firstneigh[i];
   double **x = atom->x;
   int atomi = i;
@@ -848,7 +808,7 @@ double PairLCBOP::b(int i, int j, double rij[3],
       f[atomj][0] += fj[0]; f[atomj][1] += fj[1]; f[atomj][2] += fj[2];
       f[atomk][0] += fk[0]; f[atomk][1] += fk[1]; f[atomk][2] += fk[2];
 
-      if (vflag_atom) {
+      if (vflag_either) {
         double rji[3], rki[3];
         rji[0] = -rij[0]; rji[1] = -rij[1]; rji[2] = -rij[2];
         rki[0] = -rik[0]; rki[1] = -rik[1]; rki[2] = -rik[2];
@@ -864,9 +824,9 @@ double PairLCBOP::b(int i, int j, double rij[3],
    spline interpolation for G
 ------------------------------------------------------------------------- */
 
-void PairLCBOP::g_decompose_x( double x, size_t *field_idx, double *offset ) {
+void PairLCBOP::g_decompose_x( double x, size_t *field_idx, double *offset) {
   size_t i=0;
-  while( i<(6-1) && !( x<gX[i+1] ) )
+  while ((i<(6-1)) && !(x<gX[i+1]))
     i++;
   *field_idx = i;
   *offset = ( x - gX[i] );
@@ -874,14 +834,14 @@ void PairLCBOP::g_decompose_x( double x, size_t *field_idx, double *offset ) {
 
 /* ---------------------------------------------------------------------- */
 
-double PairLCBOP::gSpline( double x, double *dgdc ) {
+double PairLCBOP::gSpline( double x, double *dgdc) {
   size_t i;
   double x_n;
   g_decompose_x( x, &i, &x_n );
   double sum = 0;
   *dgdc = 0;
   double pow_x_n = 1.0;
-  for( size_t j=0; j<5; j++ ) {
+  for (size_t j=0; j<5; j++) {
       sum += gC[j][i]*pow_x_n;
       *dgdc += gC[j+1][i]*(j+1)*pow_x_n;
       pow_x_n *= x_n;
@@ -892,7 +852,7 @@ double PairLCBOP::gSpline( double x, double *dgdc ) {
 
 /* ---------------------------------------------------------------------- */
 
-double PairLCBOP::hSpline( double x, double *dhdx ) {
+double PairLCBOP::hSpline( double x, double *dhdx) {
   if (x < -d) {
       double z = kappa*( x+d );
       double y = pow(z, 10.0);
@@ -922,7 +882,7 @@ double PairLCBOP::hSpline( double x, double *dhdx ) {
 
 /* ---------------------------------------------------------------------- */
 
-double PairLCBOP::F_conj( double N_ij, double N_ji, double N_conj_ij, double *dFN_ij, double *dFN_ji, double *dFN_ij_conj ) {
+double PairLCBOP::F_conj( double N_ij, double N_ji, double N_conj_ij, double *dFN_ij, double *dFN_ji, double *dFN_ij_conj) {
   size_t N_ij_int         = MIN( static_cast<size_t>( floor( N_ij ) ), 2 ); // 2 is the highest number of field
   size_t N_ji_int         = MIN( static_cast<size_t>( floor( N_ji ) ), 2 ); // cast to suppress warning
   double x                = N_ij - N_ij_int;
@@ -961,95 +921,47 @@ double PairLCBOP::F_conj( double N_ij, double N_ji, double N_conj_ij, double *dF
 void PairLCBOP::read_file(char *filename)
 {
   int i,k,l;
-  char s[MAXLINE];
-
-  MPI_Comm_rank(world,&me);
 
   // read file on proc 0
 
-  if (me == 0) {
-    FILE *fp = force->open_potential(filename);
-    if (fp == NULL) {
-      char str[128];
-      snprintf(str,128,"Cannot open LCBOP potential file %s",filename);
-      error->one(FLERR,str);
-    }
+  if (comm->me == 0) {
+    try {
+      PotentialFileReader reader(lmp, filename, "LCBOP");
 
-    // skip initial comment lines
+      // read parameters, one value per line, in the order of the list below.
+      // the reader skips over comment and empty lines, and any descriptive
+      // text after the leading number is ignored.
 
-    while (1) {
-      fgets(s,MAXLINE,fp);
-      if (s[0] != '#') break;
-    }
+      double *params[] = {&r_1, &r_2, &gamma_1, &A, &B_1, &B_2, &alpha, &beta_1, &beta_2,
+                          &d, &C_1, &C_4, &C_6, &L, &kappa, &R_0, &R_1, &r_0, &r_1_LR,
+                          &r_2_LR, &v_1, &v_2, &eps_1, &eps_2, &lambda_1, &lambda_2,
+                          &eps, &delta};
+      for (auto *param : params) *param = reader.next_values(1).next_double();
 
-    // read parameters
+      // F_conj spline
 
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&r_1);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&r_2);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&gamma_1);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&A);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&B_1);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&B_2);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&alpha);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&beta_1);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&beta_2);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&d);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&C_1);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&C_4);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&C_6);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&L);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&kappa);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&R_0);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&R_1);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&r_0);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&r_1_LR);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&r_2_LR);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&v_1);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&v_2);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&eps_1);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&eps_2);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&lambda_1);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&lambda_2);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&eps);
-    fgets(s,MAXLINE,fp);    sscanf(s,"%lg",&delta);
-
-    while (1) {
-      fgets(s,MAXLINE,fp);
-      if (s[0] != '#') break;
-    }
-
-    // F_conj spline
-
-    for (k = 0; k < 2; k++) { // 2 values of N_ij_conj
-      for (l = 0; l < 3; l++) { // 3 types of data: f, dfdx, dfdy
-        for (i = 0; i < 4; i++) { // 4x4 matrix
-          fgets(s,MAXLINE,fp);
-          sscanf(s,"%lg %lg %lg %lg",
-            &F_conj_data[i][0][k][l],
-            &F_conj_data[i][1][k][l],
-            &F_conj_data[i][2][k][l],
-            &F_conj_data[i][3][k][l]);
+      for (k = 0; k < 2; k++) { // 2 values of N_ij_conj
+        for (l = 0; l < 3; l++) { // 3 types of data: f, dfdx, dfdy
+          for (i = 0; i < 4; i++) { // 4x4 matrix
+            auto values = reader.next_values(4);
+            for (int j = 0; j < 4; j++) F_conj_data[i][j][k][l] = values.next_double();
+          }
         }
-        while (1) { fgets(s,MAXLINE,fp); if (s[0] != '#') break; }
       }
+
+      // G spline
+
+      // x coordinates of mesh points
+      auto gx_values = reader.next_values(6);
+      for (i = 0; i < 6; i++) gX[i] = gx_values.next_double();
+
+      for (i = 0; i < 6; i++) { // for each power in polynomial
+        auto values = reader.next_values(5);
+        for (int j = 0; j < 5; j++) gC[i][j] = values.next_double();
+      }
+    } catch (std::exception &e) {
+      error->one(FLERR, "Error reading LCBOP potential file {}: {}", filename, e.what());
     }
-
-    // G spline
-
-    // x coordinates of mesh points
-    fgets(s,MAXLINE,fp);
-    sscanf( s,"%lg %lg %lg %lg %lg %lg",
-      &gX[0], &gX[1], &gX[2],
-      &gX[3], &gX[4], &gX[5] );
-
-    for (i = 0; i < 6; i++) { // for each power in polynomial
-      fgets(s,MAXLINE,fp);
-      sscanf( s,"%lg %lg %lg %lg %lg",
-        &gC[i][0], &gC[i][1], &gC[i][2],
-        &gC[i][3], &gC[i][4] );
-    }
-
-    fclose(fp);
   }
 
   // broadcast read-in and setup values
@@ -1094,9 +1006,9 @@ void PairLCBOP::read_file(char *filename)
 ------------------------------------------------------------------------- */
 
 void PairLCBOP::spline_init() {
-  for( size_t N_conj_ij=0; N_conj_ij<2; N_conj_ij++ ) // N_conj_ij
-  for( size_t N_ij=0; N_ij<4-1; N_ij++ )
-  for( size_t N_ji=0; N_ji<4-1; N_ji++ ) {
+  for (size_t N_conj_ij=0; N_conj_ij<2; N_conj_ij++) // N_conj_ij
+  for (size_t N_ij=0; N_ij<4-1; N_ij++)
+  for (size_t N_ji=0; N_ji<4-1; N_ji++) {
     TF_conj_field &field = F_conj_field[N_ij][N_ji][N_conj_ij];
     field.f_00 = F_conj_data[N_ij  ][N_ji  ][N_conj_ij][0];
     field.f_01 = F_conj_data[N_ij  ][N_ji+1][N_conj_ij][0];
@@ -1124,7 +1036,7 @@ void PairLCBOP::spline_init() {
 //          << gX[4] << " "
 //          << gX[5] << std::endl;
 //    file << "gC:\n";
-//    for( int i=0; i<6; i++ )
+//    for (int i=0; i<6; i++)
 //      file  << gC[i][0] << " "
 //            << gC[i][1] << " "
 //            << gC[i][2] << " "
@@ -1168,7 +1080,7 @@ void PairLCBOP::spline_init() {
 //    double x_1 = 1, x_0 = -1;
 //    int n=1000;
 //    double dx = (x_1-x_0)/n;
-//    for( double x=x_0; x<=x_1+0.0001; x+=dx ) {
+//    for (double x=x_0; x<=x_1+0.0001; x+=dx) {
 //      double g, dg;
 //      g = gSpline(x, &dg);
 //      file << x << " " << g << " " << dg << std::endl;
@@ -1179,7 +1091,7 @@ void PairLCBOP::spline_init() {
 //  double x_1 = 1, x_0 = -1;
 //  int n=1000;
 //  double dx = (x_1-x_0)/n;
-//  for( double x=x_0; x<=x_1+0.0001; x+=dx ) {
+//  for (double x=x_0; x<=x_1+0.0001; x+=dx) {
 //    double h, dh;
 //    h = hSpline(x, &dh);
 //    file << x << " " << h << " " << dh << std::endl;
@@ -1191,7 +1103,7 @@ void PairLCBOP::spline_init() {
 //  double x_1 = 4, x_0 = 0;
 //  int n=1000;
 //  double dx = (x_1-x_0)/n;
-//  for( double x=x_0; x<=x_1+0.0001; x+=dx ) {
+//  for (double x=x_0; x<=x_1+0.0001; x+=dx) {
 //    double f, df;
 //    f = f_c(x, r_1, r_2, &df);
 //    file << x << " " << f << " " << df << std::endl;
@@ -1215,23 +1127,23 @@ void PairLCBOP::spline_init() {
 //
 //  file << "F_conj_0 ";
 //  double dummy;
-//  for( double y=0; y<=3.0+0.0001; y+=0.1 )
+//  for (double y=0; y<=3.0+0.0001; y+=0.1)
 //    file << y << " ";
 //  file << std::endl;
-//  for( double x=0; x<=3.0+0.0001; x+=0.1 ){
+//  for (double x=0; x<=3.0+0.0001; x+=0.1) {
 //    file << x << " ";
-//    for( double y=0; y<=3.0+0.0001; y+=0.1 )
+//    for (double y=0; y<=3.0+0.0001; y+=0.1)
 //      file << F_conj( x, y, 0, &dummy, &dummy, &dummy ) << " ";
 //    file << std::endl;
 //  }
 //
 //  file << "dF0_dx ";
-//  for( double y=0; y<=3.0+0.0001; y+=0.1 )
+//  for (double y=0; y<=3.0+0.0001; y+=0.1)
 //    file << y << " ";
 //  file << std::endl;
-//  for( double x=0; x<=3.0+0.0001; x+=0.1 ){
+//  for (double x=0; x<=3.0+0.0001; x+=0.1) {
 //    file << x << " ";
-//    for( double y=0; y<=3.0+0.0001; y+=0.1 ) {
+//    for (double y=0; y<=3.0+0.0001; y+=0.1) {
 //      double dF_dx;
 //      F_conj( x, y, 0, &dF_dx, &dummy, &dummy );
 //      file << dF_dx << " ";
@@ -1242,12 +1154,12 @@ void PairLCBOP::spline_init() {
 //
 //
 //  file << "F_conj_1 ";
-//  for( double y=0; y<=3.0+0.0001; y+=0.1 )
+//  for (double y=0; y<=3.0+0.0001; y+=0.1)
 //    file << y << " ";
 //  file << std::endl;
-//  for( double x=0; x<=3.0+0.0001; x+=0.1 ){
+//  for (double x=0; x<=3.0+0.0001; x+=0.1) {
 //    file << x << " ";
-//    for( double y=0; y<=3.0+0.0001; y+=0.1 )
+//    for (double y=0; y<=3.0+0.0001; y+=0.1)
 //      file << F_conj( x, y, 0, &dummy, &dummy, &dummy ) << " ";
 //    file << std::endl;
 //  }
@@ -1261,12 +1173,12 @@ void PairLCBOP::spline_init() {
 double PairLCBOP::memory_usage()
 {
   double bytes = 0.0;
-  bytes += maxlocal * sizeof(int);
-  bytes += maxlocal * sizeof(int *);
+  bytes += (double)maxlocal * sizeof(int);
+  bytes += (double)maxlocal * sizeof(int *);
 
   for (int i = 0; i < comm->nthreads; i++)
     bytes += ipage[i].size();
 
-  bytes += 3*maxlocal * sizeof(double);
+  bytes += (double)3*maxlocal * sizeof(double);
   return bytes;
 }

@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,19 +12,20 @@
 ------------------------------------------------------------------------- */
 
 #ifdef NPAIR_CLASS
-
-typedef NPairSSAKokkos<LMPHostType> NPairSSAKokkosHost;
+// clang-format off
+using NPairSSAKokkosHost = NPairSSAKokkos<LMPHostType>;
 NPairStyle(half/bin/newton/ssa/kk/host,
            NPairSSAKokkosHost,
-           NP_HALF | NP_BIN | NP_NEWTON | NP_ORTHO | NP_SSA | NP_GHOST | NP_KOKKOS_HOST)
+           NP_HALF | NP_BIN | NP_NEWTON | NP_ORTHO | NP_SSA | NP_GHOST | NP_KOKKOS_HOST);
 
-typedef NPairSSAKokkos<LMPDeviceType> NPairSSAKokkosDevice;
+using NPairSSAKokkosDevice = NPairSSAKokkos<LMPDeviceType>;
 NPairStyle(half/bin/newton/ssa/kk/device,
            NPairSSAKokkosDevice,
-           NP_HALF | NP_BIN | NP_NEWTON | NP_ORTHO | NP_SSA | NP_GHOST | NP_KOKKOS_DEVICE)
-
+           NP_HALF | NP_BIN | NP_NEWTON | NP_ORTHO | NP_SSA | NP_GHOST | NP_KOKKOS_DEVICE);
+// clang-format on
 #else
 
+// clang-format off
 #ifndef LMP_NPAIR_SSA_KOKKOS_H
 #define LMP_NPAIR_SSA_KOKKOS_H
 
@@ -58,21 +59,21 @@ class NPairSSAKokkos : public NPair {
   typename AT::t_int_2d ssa_gitemLen;
 
   NPairSSAKokkos(class LAMMPS *);
-  ~NPairSSAKokkos() {}
-  void copy_neighbor_info();
-  void copy_bin_info();
-  void copy_stencil_info();
-  void build(class NeighList *);
+  // checked conversion from a base class pointer, see the .cpp file
+  static NPairSSAKokkos<DeviceType> *cast(class NPair *);
+  void copy_neighbor_info() override;
+  void copy_bin_info() override;
+  void copy_stencil_info() override;
+  void build(class NeighList *) override;
  private:
   // data from Neighbor class
 
-  DAT::tdual_xfloat_2d k_cutneighsq;
+  DAT::ttransform_kkfloat_2d k_cutneighsq;
 
   // exclusion data from Neighbor class
 
   DAT::tdual_int_1d k_ex1_type,k_ex2_type;
-  DAT::tdual_int_2d k_ex_type;
-  DAT::tdual_int_1d k_ex1_group,k_ex2_group;
+  DAT::ttransform_int_2d k_ex_type;
   DAT::tdual_int_1d k_ex1_bit,k_ex2_bit;
   DAT::tdual_int_1d k_ex_mol_group;
   DAT::tdual_int_1d k_ex_mol_bit;
@@ -107,7 +108,7 @@ class NPairSSAKokkosExecute
 
   // data from Neighbor class
 
-  const typename AT::t_xfloat_2d_randomread cutneighsq;
+  const typename AT::t_kkfloat_2d_randomread cutneighsq;
 
   // exclusion data from Neighbor class
 
@@ -118,7 +119,6 @@ class NPairSSAKokkosExecute
   const typename AT::t_int_2d_const ex_type;
 
   const int nex_group;
-  const typename AT::t_int_1d_const ex1_group,ex2_group;
   const typename AT::t_int_1d_const ex1_bit,ex2_bit;
 
   const int nex_mol;
@@ -149,7 +149,7 @@ class NPairSSAKokkosExecute
 
   // data from Atom class
 
-  const typename AT::t_x_array_randomread x;
+  const typename AT::t_kkfloat_1d_3_lr_randomread x;
   const typename AT::t_int_1d_const type,mask;
   const typename AT::t_tagint_1d_const molecule;
   const typename AT::t_tagint_1d_const tag;
@@ -163,18 +163,18 @@ class NPairSSAKokkosExecute
   const int nbinx,nbiny,nbinz;
   const int mbinx,mbiny,mbinz;
   const int mbinxlo,mbinylo,mbinzlo;
-  const X_FLOAT bininvx,bininvy,bininvz;
-  X_FLOAT bboxhi[3],bboxlo[3];
+  const double bininvx,bininvy,bininvz;
+  double bboxhi[3],bboxlo[3];
 
   const int nlocal;
 
   typename AT::t_int_scalar resize;
   typename AT::t_int_scalar new_maxneighs;
-  typename ArrayTypes<LMPHostType>::t_int_scalar h_resize;
-  typename ArrayTypes<LMPHostType>::t_int_scalar h_new_maxneighs;
+  HAT::t_int_scalar h_resize;
+  HAT::t_int_scalar h_new_maxneighs;
 
   const int xperiodic, yperiodic, zperiodic;
-  const int xprd_half, yprd_half, zprd_half;
+  const double xprd_half, yprd_half, zprd_half;
 
   // SSA Work plan data structures
   int ssa_phaseCt;
@@ -189,7 +189,7 @@ class NPairSSAKokkosExecute
 
   NPairSSAKokkosExecute(
         const NeighListKokkos<DeviceType> &_neigh_list,
-        const typename AT::t_xfloat_2d_randomread &_cutneighsq,
+        const typename AT::t_kkfloat_2d_randomread &_cutneighsq,
         const typename AT::t_int_1d &_bincount,
         const typename AT::t_int_2d &_bins,
         const typename AT::t_int_1d &_gbincount,
@@ -211,7 +211,7 @@ class NPairSSAKokkosExecute
         const typename AT::t_int_2d &_d_ssa_gitemLoc,
         const typename AT::t_int_2d &_d_ssa_gitemLen,
         const int _nlocal,
-        const typename AT::t_x_array_randomread &_x,
+        const typename AT::t_kkfloat_1d_3_lr_randomread &_x,
         const typename AT::t_int_1d_const &_type,
         const typename AT::t_int_1d_const &_mask,
         const typename AT::t_tagint_1d_const &_molecule,
@@ -222,24 +222,28 @@ class NPairSSAKokkosExecute
         const int & _nbinx,const int & _nbiny,const int & _nbinz,
         const int & _mbinx,const int & _mbiny,const int & _mbinz,
         const int & _mbinxlo,const int & _mbinylo,const int & _mbinzlo,
-        const X_FLOAT &_bininvx,const X_FLOAT &_bininvy,const X_FLOAT &_bininvz,
+        const double &_bininvx,const double &_bininvy,const double &_bininvz,
         const int & _exclude,const int & _nex_type,
         const typename AT::t_int_1d_const & _ex1_type,
         const typename AT::t_int_1d_const & _ex2_type,
         const typename AT::t_int_2d_const & _ex_type,
         const int & _nex_group,
-        const typename AT::t_int_1d_const & _ex1_group,
-        const typename AT::t_int_1d_const & _ex2_group,
         const typename AT::t_int_1d_const & _ex1_bit,
         const typename AT::t_int_1d_const & _ex2_bit,
         const int & _nex_mol,
         const typename AT::t_int_1d_const & _ex_mol_group,
         const typename AT::t_int_1d_const & _ex_mol_bit,
         const typename AT::t_int_1d_const & _ex_mol_intra,
-        const X_FLOAT *_bboxhi, const X_FLOAT* _bboxlo,
+        const double *_bboxhi, const double* _bboxlo,
         const int & _xperiodic, const int & _yperiodic, const int & _zperiodic,
-        const int & _xprd_half, const int & _yprd_half, const int & _zprd_half):
+        const double & _xprd_half, const double & _yprd_half, const double & _zprd_half):
     neigh_list(_neigh_list), cutneighsq(_cutneighsq),
+    exclude(_exclude),nex_type(_nex_type),
+    ex1_type(_ex1_type),ex2_type(_ex2_type),ex_type(_ex_type),
+    nex_group(_nex_group),
+    ex1_bit(_ex1_bit),ex2_bit(_ex2_bit),nex_mol(_nex_mol),
+    ex_mol_group(_ex_mol_group),ex_mol_bit(_ex_mol_bit),
+    ex_mol_intra(_ex_mol_intra),
     bincount(_bincount),c_bincount(_bincount),bins(_bins),c_bins(_bins),
     gbincount(_gbincount),c_gbincount(_gbincount),gbins(_gbins),c_gbins(_gbins),
     lbinxlo(_lbinxlo),lbinxhi(_lbinxhi),
@@ -247,6 +251,15 @@ class NPairSSAKokkosExecute
     lbinzlo(_lbinzlo),lbinzhi(_lbinzhi),
     nstencil(_nstencil),sx1(_sx1),sy1(_sy1),sz1(_sz1),
     d_stencil(_d_stencil),d_stencilxyz(_d_stencilxyz),d_nstencil_ssa(_d_nstencil_ssa),
+    x(_x),type(_type),mask(_mask),molecule(_molecule),
+    tag(_tag),special(_special),nspecial(_nspecial),molecular(_molecular),
+    nbinx(_nbinx),nbiny(_nbiny),nbinz(_nbinz),
+    mbinx(_mbinx),mbiny(_mbiny),mbinz(_mbinz),
+    mbinxlo(_mbinxlo),mbinylo(_mbinylo),mbinzlo(_mbinzlo),
+    bininvx(_bininvx),bininvy(_bininvy),bininvz(_bininvz),
+    nlocal(_nlocal),
+    xperiodic(_xperiodic),yperiodic(_yperiodic),zperiodic(_zperiodic),
+    xprd_half(_xprd_half),yprd_half(_yprd_half),zprd_half(_zprd_half),
     ssa_phaseCt(_ssa_phaseCt),
     d_ssa_phaseLen(_d_ssa_phaseLen),
     d_ssa_phaseOff(_d_ssa_phaseOff),
@@ -255,23 +268,8 @@ class NPairSSAKokkosExecute
     ssa_gphaseCt(_ssa_gphaseCt),
     d_ssa_gphaseLen(_d_ssa_gphaseLen),
     d_ssa_gitemLoc(_d_ssa_gitemLoc),
-    d_ssa_gitemLen(_d_ssa_gitemLen),
-    nlocal(_nlocal),
-    x(_x),type(_type),mask(_mask),molecule(_molecule),
-    tag(_tag),special(_special),nspecial(_nspecial),molecular(_molecular),
-    nbinx(_nbinx),nbiny(_nbiny),nbinz(_nbinz),
-    mbinx(_mbinx),mbiny(_mbiny),mbinz(_mbinz),
-    mbinxlo(_mbinxlo),mbinylo(_mbinylo),mbinzlo(_mbinzlo),
-    bininvx(_bininvx),bininvy(_bininvy),bininvz(_bininvz),
-    exclude(_exclude),nex_type(_nex_type),
-    ex1_type(_ex1_type),ex2_type(_ex2_type),ex_type(_ex_type),
-    nex_group(_nex_group),
-    ex1_group(_ex1_group),ex2_group(_ex2_group),
-    ex1_bit(_ex1_bit),ex2_bit(_ex2_bit),nex_mol(_nex_mol),
-    ex_mol_group(_ex_mol_group),ex_mol_bit(_ex_mol_bit),
-    ex_mol_intra(_ex_mol_intra),
-    xperiodic(_xperiodic),yperiodic(_yperiodic),zperiodic(_zperiodic),
-    xprd_half(_xprd_half),yprd_half(_yprd_half),zprd_half(_zprd_half) {
+    d_ssa_gitemLen(_d_ssa_gitemLen)
+    {
 
     if (molecular == 2) moltemplate = 1;
     else moltemplate = 0;
@@ -280,32 +278,25 @@ class NPairSSAKokkosExecute
     bboxhi[0] = _bboxhi[0]; bboxhi[1] = _bboxhi[1]; bboxhi[2] = _bboxhi[2];
 
     resize = typename AT::t_int_scalar("NPairSSAKokkosExecute::resize");
-#ifndef KOKKOS_USE_CUDA_UVM
     h_resize = Kokkos::create_mirror_view(resize);
-#else
-    h_resize = resize;
-#endif
     h_resize() = 1;
     new_maxneighs = typename AT::
       t_int_scalar("NPairSSAKokkosExecute::new_maxneighs");
-#ifndef KOKKOS_USE_CUDA_UVM
     h_new_maxneighs = Kokkos::create_mirror_view(new_maxneighs);
-#else
-    h_new_maxneighs = new_maxneighs;
-#endif
     h_new_maxneighs() = neigh_list.maxneighs;
   };
 
   ~NPairSSAKokkosExecute() {neigh_list.copymode = 1;};
 
   KOKKOS_FUNCTION
-  void build_locals_onePhase(const bool firstTry, int me, int workPhase) const;
+  void build_locals_onePhase(const bool firstTry, int workPhase) const;
 
   KOKKOS_FUNCTION
   void build_ghosts_onePhase(int workPhase) const;
 
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  int coord2bin(const X_FLOAT & x,const X_FLOAT & y,const X_FLOAT & z, int* i) const
+  int coord2bin(const double & x,const double & y,const double & z, int* i) const
   {
     int ix,iy,iz;
 
@@ -340,12 +331,15 @@ class NPairSSAKokkosExecute
     return (iz-mbinzlo)*mbiny*mbinx + (iy-mbinylo)*mbinx + (ix-mbinxlo);
   }
 
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   int exclusion(const int &i,const int &j, const int &itype,const int &jtype) const;
 
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   int find_special(const int &i, const int &j) const;
 
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   int minimum_image_check(double dx, double dy, double dz) const {
     if (xperiodic && fabs(dx) > xprd_half) return 1;
@@ -361,6 +355,3 @@ class NPairSSAKokkosExecute
 #endif
 #endif
 
-/* ERROR/WARNING messages:
-
-*/

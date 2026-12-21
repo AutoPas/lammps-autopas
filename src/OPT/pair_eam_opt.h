@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,9 +12,9 @@
 ------------------------------------------------------------------------- */
 
 #ifdef PAIR_CLASS
-
-PairStyle(eam/opt,PairEAMOpt)
-
+// clang-format off
+PairStyle(eam/opt,PairEAMOpt);
+// clang-format on
 #else
 
 #ifndef LMP_PAIR_EAM_OPT_H
@@ -24,19 +24,17 @@ PairStyle(eam/opt,PairEAMOpt)
 
 namespace LAMMPS_NS {
 
-// use virtual public since this class is parent in multiple inheritance
-
-class PairEAMOpt : virtual public PairEAM {
+class PairEAMOpt : public PairEAM {
  public:
   PairEAMOpt(class LAMMPS *);
-  virtual ~PairEAMOpt() {}
-  void compute(int, int);
+
+  void compute(int, int) override;
 
  private:
-  template < int EVFLAG, int EFLAG, int NEWTON_PAIR > void eval();
+  template <int EVFLAG, int EFLAG, int NEWTON_PAIR, int HE> void eval();
 };
 
-}
+}    // namespace LAMMPS_NS
 
 #endif
 #endif

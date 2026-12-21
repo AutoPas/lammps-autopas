@@ -1,7 +1,7 @@
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -13,135 +13,130 @@
 
 /* ----------------------------------------------------------------------
    Contributing authors: Carolyn Phillips (U Mich), reservoir energy tally
-                         Aidan Thompson (SNL) GJF formulation
 ------------------------------------------------------------------------- */
 
 #include "fix_langevin.h"
-#include <mpi.h>
-#include <cmath>
-#include <cstring>
-#include "math_extra.h"
+
 #include "atom.h"
 #include "atom_vec_ellipsoid.h"
-#include "force.h"
-#include "update.h"
-#include "modify.h"
-#include "compute.h"
-#include "respa.h"
 #include "comm.h"
-#include "input.h"
-#include "variable.h"
-#include "random_mars.h"
-#include "memory.h"
+#include "compute.h"
 #include "error.h"
+#include "force.h"
 #include "group.h"
+#include "input.h"
+#include "math_extra.h"
+#include "memory.h"
+#include "modify.h"
+#include "random_mars.h"
+#include "respa.h"
+#include "update.h"
+#include "variable.h"
+
+#include <cmath>
+#include <cstring>
 
 using namespace LAMMPS_NS;
 using namespace FixConst;
 
-enum{NOBIAS,BIAS};
-enum{CONSTANT,EQUAL,ATOM};
+enum { NOBIAS, BIAS };
+enum { CONSTANT, EQUAL, ATOM };
 
-#define SINERTIA 0.4          // moment of inertia prefactor for sphere
-#define EINERTIA 0.2          // moment of inertia prefactor for ellipsoid
+static constexpr double SINERTIA = 0.4;    // moment of inertia prefactor for sphere
+static constexpr double EINERTIA = 0.2;    // moment of inertia prefactor for ellipsoid
 
 /* ---------------------------------------------------------------------- */
 
 FixLangevin::FixLangevin(LAMMPS *lmp, int narg, char **arg) :
-  Fix(lmp, narg, arg),
-  gjfflag(0), gfactor1(NULL), gfactor2(NULL), ratio(NULL), tstr(NULL),
-  flangevin(NULL), tforce(NULL), franprev(NULL), id_temp(NULL), random(NULL)
+    Fix(lmp, narg, arg), gfactor1(nullptr), gfactor2(nullptr), ratio(nullptr), tstr(nullptr),
+    avec(nullptr), flangevin(nullptr), tforce(nullptr), franprev(nullptr), lv(nullptr),
+    id_temp(nullptr), random(nullptr)
 {
-  if (narg < 7) error->all(FLERR,"Illegal fix langevin command");
+  if (narg < 7) utils::missing_cmd_args(FLERR, "fix langevin", error);
 
   dynamic_group_allow = 1;
   scalar_flag = 1;
   global_freq = 1;
   extscalar = 1;
+  ecouple_flag = 1;
   nevery = 1;
 
-  if (strstr(arg[3],"v_") == arg[3]) {
-    int n = strlen(&arg[3][2]) + 1;
-    tstr = new char[n];
-    strcpy(tstr,&arg[3][2]);
+  if (utils::strmatch(arg[3], "^v_")) {
+    tstr = utils::strdup(arg[3] + 2);
   } else {
-    t_start = force->numeric(FLERR,arg[3]);
+    t_start = utils::numeric(FLERR, arg[3], false, lmp);
     t_target = t_start;
     tstyle = CONSTANT;
   }
 
-  t_stop = force->numeric(FLERR,arg[4]);
-  t_period = force->numeric(FLERR,arg[5]);
-  seed = force->inumeric(FLERR,arg[6]);
+  t_stop = utils::numeric(FLERR, arg[4], false, lmp);
+  t_period = utils::numeric(FLERR, arg[5], false, lmp);
+  seed = utils::inumeric(FLERR, arg[6], false, lmp);
 
-  if (t_period <= 0.0) error->all(FLERR,"Fix langevin period must be > 0.0");
-  if (seed <= 0) error->all(FLERR,"Illegal fix langevin command");
+  if (t_period <= 0.0) error->all(FLERR, 5, "Fix langevin period must be > 0.0");
+  if (seed <= 0) error->all(FLERR, 6, "Fix langevin seed value must be > 0");
 
   // initialize Marsaglia RNG with processor-unique seed
 
-  random = new RanMars(lmp,seed + comm->me);
+  random = new RanMars(lmp, seed + comm->me);
 
   // allocate per-type arrays for force prefactors
 
-  gfactor1 = new double[atom->ntypes+1];
-  gfactor2 = new double[atom->ntypes+1];
-  ratio = new double[atom->ntypes+1];
+  gfactor1 = new double[atom->ntypes + 1];
+  gfactor2 = new double[atom->ntypes + 1];
+  ratio = new double[atom->ntypes + 1];
 
   // optional args
 
   for (int i = 1; i <= atom->ntypes; i++) ratio[i] = 1.0;
   ascale = 0.0;
-  gjfflag = 0;
+  nvalues = 0;
   oflag = 0;
   tallyflag = 0;
   zeroflag = 0;
+  osflag = 0;
 
   int iarg = 7;
   while (iarg < narg) {
-    if (strcmp(arg[iarg],"angmom") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal fix langevin command");
-      if (strcmp(arg[iarg+1],"no") == 0) ascale = 0.0;
-      else ascale = force->numeric(FLERR,arg[iarg+1]);
+    if (strcmp(arg[iarg], "angmom") == 0) {
+      if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "fix langevin angmom", error);
+      if (strcmp(arg[iarg + 1], "no") == 0)
+        ascale = 0.0;
+      else
+        ascale = utils::numeric(FLERR, arg[iarg + 1], false, lmp);
       iarg += 2;
-    } else if (strcmp(arg[iarg],"gjf") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal fix langevin command");
-      if (strcmp(arg[iarg+1],"no") == 0) gjfflag = 0;
-      else if (strcmp(arg[iarg+1],"yes") == 0) gjfflag = 1;
-      else error->all(FLERR,"Illegal fix langevin command");
+    } else if (strcmp(arg[iarg], "omega") == 0) {
+      if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "fix langevin omega", error);
+      oflag = utils::logical(FLERR, arg[iarg + 1], false, lmp);
       iarg += 2;
-    } else if (strcmp(arg[iarg],"omega") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal fix langevin command");
-      if (strcmp(arg[iarg+1],"no") == 0) oflag = 0;
-      else if (strcmp(arg[iarg+1],"yes") == 0) oflag = 1;
-      else error->all(FLERR,"Illegal fix langevin command");
-      iarg += 2;
-    } else if (strcmp(arg[iarg],"scale") == 0) {
-      if (iarg+3 > narg) error->all(FLERR,"Illegal fix langevin command");
-      int itype = force->inumeric(FLERR,arg[iarg+1]);
-      double scale = force->numeric(FLERR,arg[iarg+2]);
+    } else if (strcmp(arg[iarg], "scale") == 0) {
+      if (iarg + 3 > narg) utils::missing_cmd_args(FLERR, "fix langevin scale", error);
+      int itype = utils::inumeric(FLERR, arg[iarg + 1], false, lmp);
+      double scale = utils::numeric(FLERR, arg[iarg + 2], false, lmp);
       if (itype <= 0 || itype > atom->ntypes)
-        error->all(FLERR,"Illegal fix langevin command");
+        error->all(FLERR, iarg + 1,
+                   "Invalid fix langevin scale type. Must be 1 < type <= {}", atom->ntypes);
       ratio[itype] = scale;
       iarg += 3;
-    } else if (strcmp(arg[iarg],"tally") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal fix langevin command");
-      if (strcmp(arg[iarg+1],"no") == 0) tallyflag = 0;
-      else if (strcmp(arg[iarg+1],"yes") == 0) tallyflag = 1;
-      else error->all(FLERR,"Illegal fix langevin command");
+    } else if (strcmp(arg[iarg], "tally") == 0) {
+      if (iarg + 2 > narg) utils::missing_cmd_args(FLERR, "fix langevin tally", error);
+      tallyflag = utils::logical(FLERR, arg[iarg + 1], false, lmp);
       iarg += 2;
-    } else if (strcmp(arg[iarg],"zero") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal fix langevin command");
-      if (strcmp(arg[iarg+1],"no") == 0) zeroflag = 0;
-      else if (strcmp(arg[iarg+1],"yes") == 0) zeroflag = 1;
-      else error->all(FLERR,"Illegal fix langevin command");
+    } else if (strcmp(arg[iarg], "zero") == 0) {
+      if (iarg + 2 > narg)  utils::missing_cmd_args(FLERR, "fix langevin zero", error);
+      zeroflag = utils::logical(FLERR, arg[iarg + 1], false, lmp);
       iarg += 2;
-    } else error->all(FLERR,"Illegal fix langevin command");
+    } else if (strcmp(arg[iarg], "gjf") == 0) {
+      error->all(FLERR, iarg, "The GJF integrator formulation in fix {} has been removed.\n"
+                 "Please use fix gjf instead: https://docs.lammps.org/fix_gjf.html", style);
+    } else
+      error->all(FLERR, iarg, "Unknown fix langevin keyword {}", arg[iarg]);
   }
 
-  // set temperature = NULL, user can override via fix_modify if wants bias
+  // set temperature = nullptr, user can override via fix_modify if wants bias
 
-  id_temp = NULL;
-  temperature = NULL;
+  id_temp = nullptr;
+  temperature = nullptr;
 
   energy = 0.0;
 
@@ -149,50 +144,28 @@ FixLangevin::FixLangevin(LAMMPS *lmp, int narg, char **arg) :
   // compute_scalar checks for this and returns 0.0
   // if flangevin_allocated is not set
 
-  flangevin = NULL;
+  flangevin = nullptr;
   flangevin_allocated = 0;
-  franprev = NULL;
-  tforce = NULL;
+  franprev = nullptr;
+  lv = nullptr;
+  tforce = nullptr;
   maxatom1 = maxatom2 = 0;
-
-  // setup atom-based array for franprev
-  // register with Atom class
-  // no need to set peratom_flag, b/c data is for internal use only
-
-  if (gjfflag) {
-    nvalues = 3;
-    grow_arrays(atom->nmax);
-    atom->add_callback(0);
-
-  // initialize franprev to zero
-
-    int nlocal = atom->nlocal;
-    for (int i = 0; i < nlocal; i++) {
-      franprev[i][0] = 0.0;
-      franprev[i][1] = 0.0;
-      franprev[i][2] = 0.0;
-    }
-  }
-
 }
 
 /* ---------------------------------------------------------------------- */
 
 FixLangevin::~FixLangevin()
 {
+  if (copymode) return;
+
   delete random;
-  delete [] tstr;
-  delete [] gfactor1;
-  delete [] gfactor2;
-  delete [] ratio;
-  delete [] id_temp;
+  delete[] tstr;
+  delete[] gfactor1;
+  delete[] gfactor2;
+  delete[] ratio;
+  delete[] id_temp;
   memory->destroy(flangevin);
   memory->destroy(tforce);
-
-  if (gjfflag) {
-    memory->destroy(franprev);
-    atom->delete_callback(id,0);
-  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -202,8 +175,7 @@ int FixLangevin::setmask()
   int mask = 0;
   mask |= POST_FORCE;
   mask |= POST_FORCE_RESPA;
-  mask |= END_OF_STEP;
-  mask |= THERMO_ENERGY;
+  if (tallyflag) mask |= END_OF_STEP;
   return mask;
 }
 
@@ -211,20 +183,34 @@ int FixLangevin::setmask()
 
 void FixLangevin::init()
 {
-  if (oflag && !atom->sphere_flag)
-    error->all(FLERR,"Fix langevin omega requires atom style sphere");
-  if (ascale && !atom->ellipsoid_flag)
-    error->all(FLERR,"Fix langevin angmom requires atom style ellipsoid");
+  if (id_temp) {
+    temperature = modify->get_compute_by_id(id_temp);
+    if (!temperature) {
+      error->all(FLERR, "Temperature compute ID {} for fix {} does not exist", id_temp, style);
+    } else {
+      if (temperature->tempflag == 0)
+        error->all(FLERR, "Compute ID {} for fix {} does not compute temperature", id_temp, style);
+    }
+  }
+
+  if (oflag && !atom->omega_flag)
+    error->all(FLERR, "Fix langevin omega requires atom attribute omega");
+  if (oflag && !atom->radius_flag)
+    error->all(FLERR, "Fix langevin omega requires atom attribute radius");
+  if ((ascale != 0.0) && !atom->ellipsoid_flag)
+    error->all(FLERR, "Fix langevin angmom requires atom style ellipsoid");
 
   // check variable
 
   if (tstr) {
     tvar = input->variable->find(tstr);
-    if (tvar < 0)
-      error->all(FLERR,"Variable name for fix langevin does not exist");
-    if (input->variable->equalstyle(tvar)) tstyle = EQUAL;
-    else if (input->variable->atomstyle(tvar)) tstyle = ATOM;
-    else error->all(FLERR,"Variable for fix langevin is invalid style");
+    if (tvar < 0) error->all(FLERR, "Variable name {} for fix langevin does not exist", tstr);
+    if (input->variable->equalstyle(tvar))
+      tstyle = EQUAL;
+    else if (input->variable->atomstyle(tvar))
+      tstyle = ATOM;
+    else
+      error->all(FLERR, "Variable {} for fix langevin is invalid style", tstr);
   }
 
   // if oflag or ascale set, check that all group particles are finite-size
@@ -236,14 +222,12 @@ void FixLangevin::init()
 
     for (int i = 0; i < nlocal; i++)
       if (mask[i] & groupbit)
-        if (radius[i] == 0.0)
-          error->one(FLERR,"Fix langevin omega requires extended particles");
+        if (radius[i] == 0.0) error->one(FLERR, "Fix langevin omega requires extended particles");
   }
 
-  if (ascale) {
-    avec = (AtomVecEllipsoid *) atom->style_match("ellipsoid");
-    if (!avec)
-      error->all(FLERR,"Fix langevin angmom requires atom style ellipsoid");
+  if (ascale != 0.0) {
+    avec = dynamic_cast<AtomVecEllipsoid *>(atom->style_match("ellipsoid"));
+    if (!avec) error->all(FLERR, "Fix langevin angmom requires atom style ellipsoid");
 
     int *ellipsoid = atom->ellipsoid;
     int *mask = atom->mask;
@@ -251,47 +235,52 @@ void FixLangevin::init()
 
     for (int i = 0; i < nlocal; i++)
       if (mask[i] & groupbit)
-        if (ellipsoid[i] < 0)
-          error->one(FLERR,"Fix langevin angmom requires extended particles");
+        if (ellipsoid[i] < 0) error->one(FLERR, "Fix langevin angmom requires extended particles");
   }
+
+  // check that superellipsoids are not used
+
+  if (atom->superellipsoid_flag)
+    error->all(FLERR, "Fix langevin does not support superellipsoids");
 
   // set force prefactors
 
   if (!atom->rmass) {
     for (int i = 1; i <= atom->ntypes; i++) {
       gfactor1[i] = -atom->mass[i] / t_period / force->ftm2v;
-      gfactor2[i] = sqrt(atom->mass[i]) *
-        sqrt(24.0*force->boltz/t_period/update->dt/force->mvv2e) /
-        force->ftm2v;
-      gfactor1[i] *= 1.0/ratio[i];
-      gfactor2[i] *= 1.0/sqrt(ratio[i]);
+      gfactor2[i] = sqrt(atom->mass[i]) / force->ftm2v;
+      gfactor2[i] *= sqrt(24.0 * force->boltz / t_period / update->dt / force->mvv2e);
+      gfactor1[i] *= 1.0 / ratio[i];
+      gfactor2[i] *= 1.0 / sqrt(ratio[i]);
     }
   }
 
-  if (temperature && temperature->tempbias) tbiasflag = BIAS;
-  else tbiasflag = NOBIAS;
+  if (temperature && temperature->tempbias)
+    tbiasflag = BIAS;
+  else
+    tbiasflag = NOBIAS;
 
-  if (strstr(update->integrate_style,"respa"))
-    nlevels_respa = ((Respa *) update->integrate)->nlevels;
-
-  if (gjfflag) gjffac = 1.0/(1.0+update->dt/2.0/t_period);
-
+  if (utils::strmatch(update->integrate_style, "^respa")) {
+    nlevels_respa = (static_cast<Respa *>(update->integrate))->nlevels;
+  }
 }
 
 /* ---------------------------------------------------------------------- */
 
 void FixLangevin::setup(int vflag)
 {
-  if (strstr(update->integrate_style,"verlet"))
+  if (utils::strmatch(update->integrate_style, "^verlet"))
     post_force(vflag);
   else {
-    ((Respa *) update->integrate)->copy_flevel_f(nlevels_respa-1);
-    post_force_respa(vflag,nlevels_respa-1,0);
-    ((Respa *) update->integrate)->copy_f_flevel(nlevels_respa-1);
+    auto *respa = static_cast<Respa *>(update->integrate);
+    respa->copy_flevel_f(nlevels_respa - 1);
+    post_force_respa(vflag, nlevels_respa - 1, 0);
+    respa->copy_f_flevel(nlevels_respa - 1);
   }
 }
 
 /* ---------------------------------------------------------------------- */
+// clang-format off
 
 void FixLangevin::post_force(int /*vflag*/)
 {
@@ -299,134 +288,70 @@ void FixLangevin::post_force(int /*vflag*/)
 
   // enumerate all 2^6 possibilities for template parameters
   // this avoids testing them inside inner loop:
-  // TSTYLEATOM, GJF, TALLY, BIAS, RMASS, ZERO
+  // TSTYLEATOM, TALLY, BIAS, RMASS, ZERO
 
   if (tstyle == ATOM)
-    if (gjfflag)
-      if (tallyflag)
-        if (tbiasflag == BIAS)
-          if (rmass)
-            if (zeroflag) post_force_templated<1,1,1,1,1,1>();
-            else          post_force_templated<1,1,1,1,1,0>();
-          else
-            if (zeroflag) post_force_templated<1,1,1,1,0,1>();
-            else          post_force_templated<1,1,1,1,0,0>();
+    if (tallyflag || osflag)
+      if (tbiasflag == BIAS)
+        if (rmass)
+          if (zeroflag) post_force_templated<1,1,1,1,1>();
+          else          post_force_templated<1,1,1,1,0>();
         else
-          if (rmass)
-            if (zeroflag) post_force_templated<1,1,1,0,1,1>();
-            else          post_force_templated<1,1,1,0,1,0>();
-          else
-            if (zeroflag) post_force_templated<1,1,1,0,0,1>();
-            else          post_force_templated<1,1,1,0,0,0>();
+          if (zeroflag) post_force_templated<1,1,1,0,1>();
+          else          post_force_templated<1,1,1,0,0>();
       else
-        if (tbiasflag == BIAS)
-          if (rmass)
-            if (zeroflag) post_force_templated<1,1,0,1,1,1>();
-            else          post_force_templated<1,1,0,1,1,0>();
-          else
-            if (zeroflag) post_force_templated<1,1,0,1,0,1>();
-            else          post_force_templated<1,1,0,1,0,0>();
+        if (rmass)
+          if (zeroflag) post_force_templated<1,1,0,1,1>();
+          else          post_force_templated<1,1,0,1,0>();
         else
-          if (rmass)
-            if (zeroflag) post_force_templated<1,1,0,0,1,1>();
-            else          post_force_templated<1,1,0,0,1,0>();
-          else
-            if (zeroflag) post_force_templated<1,1,0,0,0,1>();
-            else          post_force_templated<1,1,0,0,0,0>();
+          if (zeroflag) post_force_templated<1,1,0,0,1>();
+          else          post_force_templated<1,1,0,0,0>();
     else
-      if (tallyflag)
-        if (tbiasflag == BIAS)
-          if (rmass)
-            if (zeroflag) post_force_templated<1,0,1,1,1,1>();
-            else          post_force_templated<1,0,1,1,1,0>();
-          else
-            if (zeroflag) post_force_templated<1,0,1,1,0,1>();
-            else          post_force_templated<1,0,1,1,0,0>();
+      if (tbiasflag == BIAS)
+        if (rmass)
+          if (zeroflag) post_force_templated<1,0,1,1,1>();
+          else          post_force_templated<1,0,1,1,0>();
         else
-          if (rmass)
-            if (zeroflag) post_force_templated<1,0,1,0,1,1>();
-            else          post_force_templated<1,0,1,0,1,0>();
-          else
-            if (zeroflag) post_force_templated<1,0,1,0,0,1>();
-            else          post_force_templated<1,0,1,0,0,0>();
+          if (zeroflag) post_force_templated<1,0,1,0,1>();
+          else          post_force_templated<1,0,1,0,0>();
       else
-        if (tbiasflag == BIAS)
-          if (rmass)
-            if (zeroflag) post_force_templated<1,0,0,1,1,1>();
-            else          post_force_templated<1,0,0,1,1,0>();
-          else
-            if (zeroflag) post_force_templated<1,0,0,1,0,1>();
-            else          post_force_templated<1,0,0,1,0,0>();
+        if (rmass)
+          if (zeroflag) post_force_templated<1,0,0,1,1>();
+          else          post_force_templated<1,0,0,1,0>();
         else
-          if (rmass)
-            if (zeroflag) post_force_templated<1,0,0,0,1,1>();
-            else          post_force_templated<1,0,0,0,1,0>();
-          else
-            if (zeroflag) post_force_templated<1,0,0,0,0,1>();
-            else          post_force_templated<1,0,0,0,0,0>();
+          if (zeroflag) post_force_templated<1,0,0,0,1>();
+          else          post_force_templated<1,0,0,0,0>();
   else
-    if (gjfflag)
-      if (tallyflag)
-        if (tbiasflag == BIAS)
-          if (rmass)
-            if (zeroflag) post_force_templated<0,1,1,1,1,1>();
-            else          post_force_templated<0,1,1,1,1,0>();
-          else
-            if (zeroflag) post_force_templated<0,1,1,1,0,1>();
-            else          post_force_templated<0,1,1,1,0,0>();
+    if (tallyflag || osflag)
+      if (tbiasflag == BIAS)
+        if (rmass)
+          if (zeroflag) post_force_templated<0,1,1,1,1>();
+          else          post_force_templated<0,1,1,1,0>();
         else
-          if (rmass)
-            if (zeroflag) post_force_templated<0,1,1,0,1,1>();
-            else          post_force_templated<0,1,1,0,1,0>();
-          else
-            if (zeroflag) post_force_templated<0,1,1,0,0,1>();
-            else          post_force_templated<0,1,1,0,0,0>();
+          if (zeroflag) post_force_templated<0,1,1,0,1>();
+          else          post_force_templated<0,1,1,0,0>();
       else
-        if (tbiasflag == BIAS)
-          if (rmass)
-            if (zeroflag) post_force_templated<0,1,0,1,1,1>();
-            else          post_force_templated<0,1,0,1,1,0>();
-          else
-            if (zeroflag) post_force_templated<0,1,0,1,0,1>();
-            else          post_force_templated<0,1,0,1,0,0>();
+        if (rmass)
+          if (zeroflag) post_force_templated<0,1,0,1,1>();
+          else          post_force_templated<0,1,0,1,0>();
         else
-          if (rmass)
-            if (zeroflag) post_force_templated<0,1,0,0,1,1>();
-            else          post_force_templated<0,1,0,0,1,0>();
-          else
-            if (zeroflag) post_force_templated<0,1,0,0,0,1>();
-            else          post_force_templated<0,1,0,0,0,0>();
+          if (zeroflag) post_force_templated<0,1,0,0,1>();
+          else          post_force_templated<0,1,0,0,0>();
     else
-      if (tallyflag)
-        if (tbiasflag == BIAS)
-          if (rmass)
-            if (zeroflag) post_force_templated<0,0,1,1,1,1>();
-            else          post_force_templated<0,0,1,1,1,0>();
-          else
-            if (zeroflag) post_force_templated<0,0,1,1,0,1>();
-            else          post_force_templated<0,0,1,1,0,0>();
+      if (tbiasflag == BIAS)
+        if (rmass)
+          if (zeroflag) post_force_templated<0,0,1,1,1>();
+          else          post_force_templated<0,0,1,1,0>();
         else
-          if (rmass)
-            if (zeroflag) post_force_templated<0,0,1,0,1,1>();
-            else          post_force_templated<0,0,1,0,1,0>();
-          else
-            if (zeroflag) post_force_templated<0,0,1,0,0,1>();
-            else          post_force_templated<0,0,1,0,0,0>();
+          if (zeroflag) post_force_templated<0,0,1,0,1>();
+          else          post_force_templated<0,0,1,0,0>();
       else
-        if (tbiasflag == BIAS)
-          if (rmass)
-            if (zeroflag) post_force_templated<0,0,0,1,1,1>();
-            else          post_force_templated<0,0,0,1,1,0>();
-          else
-            if (zeroflag) post_force_templated<0,0,0,1,0,1>();
-            else          post_force_templated<0,0,0,1,0,0>();
+        if (rmass)
+          if (zeroflag) post_force_templated<0,0,0,1,1>();
+          else          post_force_templated<0,0,0,1,0>();
         else
-          if (rmass)
-            if (zeroflag) post_force_templated<0,0,0,0,1,1>();
-            else          post_force_templated<0,0,0,0,1,0>();
-          else
-            if (zeroflag) post_force_templated<0,0,0,0,0,1>();
-            else          post_force_templated<0,0,0,0,0,0>();
+          if (zeroflag) post_force_templated<0,0,0,0,1>();
+          else          post_force_templated<0,0,0,0,0>();
 }
 
 /* ---------------------------------------------------------------------- */
@@ -440,8 +365,7 @@ void FixLangevin::post_force_respa(int vflag, int ilevel, int /*iloop*/)
    modify forces using one of the many Langevin styles
 ------------------------------------------------------------------------- */
 
-template < int Tp_TSTYLEATOM, int Tp_GJF, int Tp_TALLY,
-           int Tp_BIAS, int Tp_RMASS, int Tp_ZERO >
+template<int Tp_TSTYLEATOM, int Tp_TALLY, int Tp_BIAS, int Tp_RMASS, int Tp_ZERO>
 void FixLangevin::post_force_templated()
 {
   double gamma1,gamma2;
@@ -457,9 +381,6 @@ void FixLangevin::post_force_templated()
 
   // for Tp_TSTYLEATOM:
   //   use per-atom per-coord target temperature
-  // for Tp_GJF:
-  //   use Gronbech-Jensen/Farago algorithm
-  //   else use regular algorithm
   // for Tp_TALLY:
   //   store drag plus random forces in flangevin[nlocal][3]
   // for Tp_BIAS:
@@ -476,7 +397,6 @@ void FixLangevin::post_force_templated()
 
   double fdrag[3],fran[3],fsum[3],fsumall[3];
   bigint count;
-  double fswap;
 
   double boltz = force->boltz;
   double dt = update->dt;
@@ -537,42 +457,20 @@ void FixLangevin::post_force_templated()
         fdrag[2] = gamma1*v[i][2];
       }
 
-      if (Tp_GJF) {
-        fswap = 0.5*(fran[0]+franprev[i][0]);
-        franprev[i][0] = fran[0];
-        fran[0] = fswap;
-        fswap = 0.5*(fran[1]+franprev[i][1]);
-        franprev[i][1] = fran[1];
-        fran[1] = fswap;
-        fswap = 0.5*(fran[2]+franprev[i][2]);
-        franprev[i][2] = fran[2];
-        fran[2] = fswap;
-
-        fdrag[0] *= gjffac;
-        fdrag[1] *= gjffac;
-        fdrag[2] *= gjffac;
-        fran[0] *= gjffac;
-        fran[1] *= gjffac;
-        fran[2] *= gjffac;
-        f[i][0] *= gjffac;
-        f[i][1] *= gjffac;
-        f[i][2] *= gjffac;
-      }
-
       f[i][0] += fdrag[0] + fran[0];
       f[i][1] += fdrag[1] + fran[1];
       f[i][2] += fdrag[2] + fran[2];
-
-      if (Tp_TALLY) {
-        flangevin[i][0] = fdrag[0] + fran[0];
-        flangevin[i][1] = fdrag[1] + fran[1];
-        flangevin[i][2] = fdrag[2] + fran[2];
-      }
 
       if (Tp_ZERO) {
         fsum[0] += fran[0];
         fsum[1] += fran[1];
         fsum[2] += fran[2];
+      }
+
+      if (Tp_TALLY) {
+        flangevin[i][0] = fdrag[0] + fran[0];
+        flangevin[i][1] = fdrag[1] + fran[1];
+        flangevin[i][2] = fdrag[2] + fran[2];
       }
     }
   }
@@ -601,7 +499,7 @@ void FixLangevin::post_force_templated()
   // thermostat omega and angmom
 
   if (oflag) omega_thermostat();
-  if (ascale) angmom_thermostat();
+  if (ascale != 0.0) angmom_thermostat();
 }
 
 /* ----------------------------------------------------------------------
@@ -627,7 +525,7 @@ void FixLangevin::compute_target()
     if (tstyle == EQUAL) {
       t_target = input->variable->compute_equal(tvar);
       if (t_target < 0.0)
-        error->one(FLERR,"Fix langevin variable returned negative temperature");
+        error->one(FLERR, "Fix langevin variable returned negative temperature");
       tsqrt = sqrt(t_target);
     } else {
       if (atom->nmax > maxatom2) {
@@ -639,8 +537,7 @@ void FixLangevin::compute_target()
       for (int i = 0; i < nlocal; i++)
         if (mask[i] & groupbit)
             if (tforce[i] < 0.0)
-              error->one(FLERR,
-                         "Fix langevin variable returned negative temperature");
+              error->one(FLERR, "Fix langevin variable returned negative temperature");
     }
     modify->addstep_compute(update->ntimestep + 1);
   }
@@ -753,22 +650,22 @@ void FixLangevin::angmom_thermostat()
 
 void FixLangevin::end_of_step()
 {
-  if (!tallyflag) return;
-
   double **v = atom->v;
   int *mask = atom->mask;
   int nlocal = atom->nlocal;
 
   energy_onestep = 0.0;
 
-  for (int i = 0; i < nlocal; i++)
-    if (mask[i] & groupbit)
-      energy_onestep += flangevin[i][0]*v[i][0] + flangevin[i][1]*v[i][1] +
-        flangevin[i][2]*v[i][2];
-
+  if (tallyflag) {
+    for (int i = 0; i < nlocal; i++)
+      if (mask[i] & groupbit)
+        energy_onestep += flangevin[i][0]*v[i][0] + flangevin[i][1]*v[i][1] +
+          flangevin[i][2]*v[i][2];
+  }
   energy += energy_onestep*update->dt;
 }
 
+// clang-format on
 /* ---------------------------------------------------------------------- */
 
 void FixLangevin::reset_target(double t_new)
@@ -782,10 +679,9 @@ void FixLangevin::reset_dt()
 {
   if (atom->mass) {
     for (int i = 1; i <= atom->ntypes; i++) {
-      gfactor2[i] = sqrt(atom->mass[i]) *
-        sqrt(24.0*force->boltz/t_period/update->dt/force->mvv2e) /
-        force->ftm2v;
-      gfactor2[i] *= 1.0/sqrt(ratio[i]);
+      gfactor2[i] = sqrt(atom->mass[i]) / force->ftm2v;
+      gfactor2[i] *= sqrt(24.0 * force->boltz / t_period / update->dt / force->mvv2e);
+      gfactor2[i] *= 1.0 / sqrt(ratio[i]);
     }
   }
 }
@@ -794,23 +690,19 @@ void FixLangevin::reset_dt()
 
 int FixLangevin::modify_param(int narg, char **arg)
 {
-  if (strcmp(arg[0],"temp") == 0) {
-    if (narg < 2) error->all(FLERR,"Illegal fix_modify command");
-    delete [] id_temp;
-    int n = strlen(arg[1]) + 1;
-    id_temp = new char[n];
-    strcpy(id_temp,arg[1]);
-
-    int icompute = modify->find_compute(id_temp);
-    if (icompute < 0)
-      error->all(FLERR,"Could not find fix_modify temperature ID");
-    temperature = modify->compute[icompute];
+  if (strcmp(arg[0], "temp") == 0) {
+    if (narg < 2) utils::missing_cmd_args(FLERR, "fix_modify", error);
+    delete[] id_temp;
+    id_temp = utils::strdup(arg[1]);
+    temperature = modify->get_compute_by_id(id_temp);
+    if (!temperature)
+      error->all(FLERR, "Could not find fix_modify temperature compute ID: {}", id_temp);
 
     if (temperature->tempflag == 0)
-      error->all(FLERR,
-                 "Fix_modify temperature ID does not compute temperature");
+      error->all(FLERR, "Fix_modify temperature compute {} does not compute temperature", id_temp);
     if (temperature->igroup != igroup && comm->me == 0)
-      error->warning(FLERR,"Group for fix_modify temp != fix group");
+      error->warning(FLERR, "Group for fix_modify temp != fix group: {} vs {}",
+                     group->names[igroup], group->names[temperature->igroup]);
     return 2;
   }
   return 0;
@@ -832,17 +724,17 @@ double FixLangevin::compute_scalar()
     energy_onestep = 0.0;
     for (int i = 0; i < nlocal; i++)
       if (mask[i] & groupbit)
-        energy_onestep += flangevin[i][0]*v[i][0] + flangevin[i][1]*v[i][1] +
-          flangevin[i][2]*v[i][2];
-    energy = 0.5*energy_onestep*update->dt;
+        energy_onestep +=
+          flangevin[i][0] * v[i][0] + flangevin[i][1] * v[i][1] + flangevin[i][2] * v[i][2];
+    energy = 0.5 * energy_onestep * update->dt;
   }
 
   // convert midstep energy back to previous fullstep energy
 
-  double energy_me = energy - 0.5*energy_onestep*update->dt;
+  double energy_me = energy - 0.5 * energy_onestep * update->dt;
 
   double energy_all;
-  MPI_Allreduce(&energy_me,&energy_all,1,MPI_DOUBLE,MPI_SUM,world);
+  MPI_Allreduce(&energy_me, &energy_all, 1, MPI_DOUBLE, MPI_SUM, world);
   return -energy_all;
 }
 
@@ -853,10 +745,8 @@ double FixLangevin::compute_scalar()
 void *FixLangevin::extract(const char *str, int &dim)
 {
   dim = 0;
-  if (strcmp(str,"t_target") == 0) {
-    return &t_target;
-  }
-  return NULL;
+  if (strcmp(str, "t_target") == 0) { return &t_target; }
+  return nullptr;
 }
 
 /* ----------------------------------------------------------------------
@@ -866,9 +756,9 @@ void *FixLangevin::extract(const char *str, int &dim)
 double FixLangevin::memory_usage()
 {
   double bytes = 0.0;
-  if (gjfflag) bytes += atom->nmax*3 * sizeof(double);
-  if (tallyflag) bytes += atom->nmax*3 * sizeof(double);
-  if (tforce) bytes += atom->nmax * sizeof(double);
+  if (flangevin_allocated) bytes += (double) atom->nmax * 3 * sizeof(double);    // flangevin[nmax][3]
+  if (tallyflag || osflag) bytes += (double) atom->nmax * 3 * sizeof(double);    // franprev[nmax][3]
+  if (tforce) bytes += (double) atom->nmax * sizeof(double);                     // tforce[nmax]
   return bytes;
 }
 
@@ -878,7 +768,8 @@ double FixLangevin::memory_usage()
 
 void FixLangevin::grow_arrays(int nmax)
 {
-  memory->grow(franprev,nmax,3,"fix_langevin:franprev");
+  memory->grow(franprev, nmax, 3, "fix_langevin:franprev");
+  memory->grow(lv, nmax, 3, "fix_langevin:lv");
 }
 
 /* ----------------------------------------------------------------------
@@ -887,8 +778,12 @@ void FixLangevin::grow_arrays(int nmax)
 
 void FixLangevin::copy_arrays(int i, int j, int /*delflag*/)
 {
-  for (int m = 0; m < nvalues; m++)
-    franprev[j][m] = franprev[i][m];
+  franprev[j][0] = franprev[i][0];
+  franprev[j][1] = franprev[i][1];
+  franprev[j][2] = franprev[i][2];
+  lv[j][0] = lv[i][0];
+  lv[j][1] = lv[i][1];
+  lv[j][2] = lv[i][2];
 }
 
 /* ----------------------------------------------------------------------
@@ -897,8 +792,14 @@ void FixLangevin::copy_arrays(int i, int j, int /*delflag*/)
 
 int FixLangevin::pack_exchange(int i, double *buf)
 {
-  for (int m = 0; m < nvalues; m++) buf[m] = franprev[i][m];
-  return nvalues;
+  int n = 0;
+  buf[n++] = franprev[i][0];
+  buf[n++] = franprev[i][1];
+  buf[n++] = franprev[i][2];
+  buf[n++] = lv[i][0];
+  buf[n++] = lv[i][1];
+  buf[n++] = lv[i][2];
+  return n;
 }
 
 /* ----------------------------------------------------------------------
@@ -907,6 +808,12 @@ int FixLangevin::pack_exchange(int i, double *buf)
 
 int FixLangevin::unpack_exchange(int nlocal, double *buf)
 {
-  for (int m = 0; m < nvalues; m++) franprev[nlocal][m] = buf[m];
-  return nvalues;
+  int n = 0;
+  franprev[nlocal][0] = buf[n++];
+  franprev[nlocal][1] = buf[n++];
+  franprev[nlocal][2] = buf[n++];
+  lv[nlocal][0] = buf[n++];
+  lv[nlocal][1] = buf[n++];
+  lv[nlocal][2] = buf[n++];
+  return n;
 }

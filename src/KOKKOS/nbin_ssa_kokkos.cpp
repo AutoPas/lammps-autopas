@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -17,13 +18,13 @@
 ------------------------------------------------------------------------- */
 
 #include "nbin_ssa_kokkos.h"
-#include "neighbor.h"
+
 #include "atom_kokkos.h"
 #include "domain.h"
+#include "group.h"
 #include "update.h"
 #include "atom_masks.h"
-
-// #include "memory_kokkos.h"
+#include "kokkos_type.h"
 
 using namespace LAMMPS_NS;
 
@@ -41,7 +42,6 @@ NBinSSAKokkos<DeviceType>::NBinSSAKokkos(LAMMPS *lmp) : NBinStandard(lmp)
   d_lbinxhi = typename AT::t_int_scalar("NBinSSAKokkos::d_lbinxhi");
   d_lbinyhi = typename AT::t_int_scalar("NBinSSAKokkos::d_lbinyhi");
   d_lbinzhi = typename AT::t_int_scalar("NBinSSAKokkos::d_lbinzhi");
-#ifndef KOKKOS_USE_CUDA_UVM
   h_resize = Kokkos::create_mirror_view(d_resize);
   h_lbinxlo = Kokkos::create_mirror_view(d_lbinxlo);
   h_lbinylo = Kokkos::create_mirror_view(d_lbinylo);
@@ -49,15 +49,6 @@ NBinSSAKokkos<DeviceType>::NBinSSAKokkos(LAMMPS *lmp) : NBinStandard(lmp)
   h_lbinxhi = Kokkos::create_mirror_view(d_lbinxhi);
   h_lbinyhi = Kokkos::create_mirror_view(d_lbinyhi);
   h_lbinzhi = Kokkos::create_mirror_view(d_lbinzhi);
-#else
-  h_resize = d_resize;
-  h_lbinxlo = d_lbinxlo;
-  h_lbinylo = d_lbinylo;
-  h_lbinzlo = d_lbinzlo;
-  h_lbinxhi = d_lbinxhi;
-  h_lbinyhi = d_lbinyhi;
-  h_lbinzhi = d_lbinzhi;
-#endif
   h_resize() = 1;
 
   k_gbincount = DAT::tdual_int_1d("NBinSSAKokkos::gbincount",8);
@@ -67,9 +58,9 @@ NBinSSAKokkos<DeviceType>::NBinSSAKokkos(LAMMPS *lmp) : NBinStandard(lmp)
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-void NBinSSAKokkos<DeviceType>::bin_atoms_setup(int nall)
+void NBinSSAKokkos<DeviceType>::bin_atoms_setup(int /*nall*/)
 {
-  if (mbins > (int) k_bins.h_view.extent(0)) {
+  if (mbins > (int) k_bins.view_host().extent(0)) {
     k_bins = DAT::tdual_int_2d("NBinSSAKokkos::bins",mbins,atoms_per_bin);
     bins = k_bins.view<DeviceType>();
 
@@ -79,7 +70,7 @@ void NBinSSAKokkos<DeviceType>::bin_atoms_setup(int nall)
 
   ghosts_per_gbin = atom->nghost / 7; // estimate needed size
 
-  if (ghosts_per_gbin > (int) k_gbins.h_view.extent(1)) {
+  if (ghosts_per_gbin > (int) k_gbins.view_host().extent(1)) {
     k_gbins = DAT::tdual_int_2d("NBinSSAKokkos::gbins",8,ghosts_per_gbin);
     gbins = k_gbins.view<DeviceType>();
   }
@@ -91,12 +82,12 @@ void NBinSSAKokkos<DeviceType>::bin_atoms_setup(int nall)
   h_lbinxhi() = 0; // Safe to = mbinx - stencil->sx - 1
   h_lbinyhi() = 0; // Safe to = mbiny - stencil->sy - 1
   h_lbinzhi() = 0; // Safe to = mbinz - stencil->sz - 1
-  deep_copy(d_lbinxlo, h_lbinxlo);
-  deep_copy(d_lbinylo, h_lbinylo);
-  deep_copy(d_lbinzlo, h_lbinzlo);
-  deep_copy(d_lbinxhi, h_lbinxhi);
-  deep_copy(d_lbinyhi, h_lbinyhi);
-  deep_copy(d_lbinzhi, h_lbinzhi);
+  Kokkos::deep_copy(d_lbinxlo, h_lbinxlo);
+  Kokkos::deep_copy(d_lbinylo, h_lbinylo);
+  Kokkos::deep_copy(d_lbinzlo, h_lbinzlo);
+  Kokkos::deep_copy(d_lbinxhi, h_lbinxhi);
+  Kokkos::deep_copy(d_lbinyhi, h_lbinyhi);
+  Kokkos::deep_copy(d_lbinzhi, h_lbinzhi);
 }
 
 /* ----------------------------------------------------------------------
@@ -114,6 +105,22 @@ void NBinSSAKokkos<DeviceType>::bin_atoms()
   int nlocal = atom->nlocal;
   int nghost = atom->nghost;
   int nall = nlocal + nghost;
+
+  // an include group leaves out the atoms its pairs are not built from: the
+  // owned atoms of the group are the first nfirst, and of the ghosts only
+  // those in the group are binned.  This is what NBinSSA::bin_atoms() does,
+  // and without it the atoms outside the group turn up in the lists of the
+  // atoms inside it.  The ghosts still start at the number of owned atoms.
+
+  const int nowned = nlocal;
+  const int group_bitmask = includegroup ? group->bitmask[includegroup] : 0;
+  if (includegroup) nlocal = atom->nfirst;
+
+  typename AT::t_int_1d mask_;
+  if (includegroup) {
+    atomKK->sync(ExecutionSpaceFromDevice<DeviceType>::space,MASK_MASK);
+    mask_ = atomKK->k_mask.view<DeviceType>();
+  }
 
   atomKK->sync(ExecutionSpaceFromDevice<DeviceType>::space,X_MASK);
   x = atomKK->k_x.view<DeviceType>();
@@ -134,50 +141,55 @@ void NBinSSAKokkos<DeviceType>::bin_atoms()
   // find each local atom's binID
   {
     atoms_per_bin = 0;
+    copymode = 1;
     NPairSSAKokkosBinIDAtomsFunctor<DeviceType> f(*this);
     Kokkos::parallel_reduce(nlocal, f, atoms_per_bin);
+    copymode = 0;
   }
-  deep_copy(h_lbinxlo, d_lbinxlo);
-  deep_copy(h_lbinylo, d_lbinylo);
-  deep_copy(h_lbinzlo, d_lbinzlo);
-  deep_copy(h_lbinxhi, d_lbinxhi);
-  deep_copy(h_lbinyhi, d_lbinyhi);
-  deep_copy(h_lbinzhi, d_lbinzhi);
+  Kokkos::deep_copy(h_lbinxlo, d_lbinxlo);
+  Kokkos::deep_copy(h_lbinylo, d_lbinylo);
+  Kokkos::deep_copy(h_lbinzlo, d_lbinzlo);
+  Kokkos::deep_copy(h_lbinxhi, d_lbinxhi);
+  Kokkos::deep_copy(h_lbinyhi, d_lbinyhi);
+  Kokkos::deep_copy(h_lbinzhi, d_lbinzhi);
 
   // find each ghost's binID (AIR number)
   {
-    for (int i = 0; i < 8; i++) k_gbincount.h_view(i) = 0;
-    k_gbincount.modify<LMPHostType>();
+    for (int i = 0; i < 8; i++) k_gbincount.view_host()(i) = 0;
+    k_gbincount.modify_host();
     k_gbincount.sync<DeviceType>();
     ghosts_per_gbin = 0;
+    copymode = 1;
     NPairSSAKokkosBinIDGhostsFunctor<DeviceType> f(*this);
-    Kokkos::parallel_reduce(Kokkos::RangePolicy<LMPDeviceType>(nlocal,nall), f, ghosts_per_gbin);
+    Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType>(nowned,nall), f, ghosts_per_gbin);
+    copymode = 0;
   }
 
   // actually bin the ghost atoms
   {
-    if(ghosts_per_gbin > (int) gbins.extent(1)) {
+    if (ghosts_per_gbin > (int) gbins.extent(1)) {
       k_gbins = DAT::tdual_int_2d("gbins", 8, ghosts_per_gbin);
       gbins = k_gbins.view<DeviceType>();
     }
-    for (int i = 0; i < 8; i++) k_gbincount.h_view(i) = 0;
-    k_gbincount.modify<LMPHostType>();
+    for (int i = 0; i < 8; i++) k_gbincount.view_host()(i) = 0;
+    k_gbincount.modify_host();
     k_gbincount.sync<DeviceType>();
 
     auto binID_ = binID;
     auto gbincount_ = gbincount;
     auto gbins_ = gbins;
 
-    Kokkos::parallel_for(Kokkos::RangePolicy<LMPDeviceType>(nlocal,nall),
-      LAMMPS_LAMBDA (const int i) {
+    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(nowned,nall),
+     LAMMPS_LAMBDA (const int i) {
+      if (group_bitmask && !(mask_(i) & group_bitmask)) return;
       const int iAIR = binID_(i);
       if (iAIR > 0) { // include only ghost atoms in an AIR
         const int ac = Kokkos::atomic_fetch_add(&gbincount_[iAIR], (int)1);
         gbins_(iAIR, ac) = i;
       }
     });
-    Kokkos::parallel_for(Kokkos::RangePolicy<LMPDeviceType>(1,8),
-      LAMMPS_LAMBDA (const int i) {
+    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(1,8),
+     LAMMPS_LAMBDA (const int i) {
       sortBin(gbincount_, gbins_, i);
     });
   }
@@ -197,11 +209,13 @@ void NBinSSAKokkos<DeviceType>::bin_atoms()
     auto bincount_ = bincount;
     auto bins_ = bins;
 
+    copymode = 1;
     NPairSSAKokkosBinAtomsFunctor<DeviceType> f(*this);
     Kokkos::parallel_for(nlocal, f);
+    copymode = 0;
 
-    Kokkos::parallel_for(mbins,
-      LAMMPS_LAMBDA (const int i) {
+    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0,mbins),
+     LAMMPS_LAMBDA (const int i) {
       sortBin(bincount_, bins_, i);
     });
   }
@@ -220,6 +234,7 @@ void NBinSSAKokkos<DeviceType>::bin_atoms()
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 void NBinSSAKokkos<DeviceType>::binAtomsItem(const int &i) const
 {
@@ -229,30 +244,48 @@ void NBinSSAKokkos<DeviceType>::binAtomsItem(const int &i) const
 }
 
 template<class DeviceType>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 void NBinSSAKokkos<DeviceType>::binIDAtomsItem(const int &i, int &update) const
 {
+  // a non-numeric coordinate would produce a bogus bin index and the atomic
+  // update below would write out of bounds, so stop right here
+
+  if (!Kokkos::isfinite(x(i, 0)) || !Kokkos::isfinite(x(i, 1)) || !Kokkos::isfinite(x(i, 2)))
+    Kokkos::abort("Non-numeric positions - simulation unstable");
+
   int loc[3];
-  const int ibin = coord2bin(x(i, 0), x(i, 1), x(i, 2), &(loc[0]));
+  const int ibin = coord2bin(static_cast<double>(x(i, 0)), static_cast<double>(x(i, 1)), static_cast<double>(x(i, 2)), &(loc[0]));
+
+  // an atom that has left the region covered by the bins gets a bin index
+  // outside of the bin arrays and the atomic update below, as well as the
+  // one in binAtomsItem(), would write out of bounds.  this happens when
+  // atoms are lost or move too far between two neighbor list builds, so
+  // stop right here as well
+
+  if ((ibin < 0) || (ibin >= mbins))
+    Kokkos::abort("Atom outside of neighbor bin range - simulation unstable");
+
   binID(i) = ibin;
 
   // Find the bounding box of the local atoms in the bins
-  if (loc[0] < d_lbinxlo()) Kokkos::atomic_fetch_min(&d_lbinxlo(),loc[0]);
-  if (loc[0] >= d_lbinxhi()) Kokkos::atomic_fetch_max(&d_lbinxhi(),loc[0] + 1);
-  if (loc[1] < d_lbinylo()) Kokkos::atomic_fetch_min(&d_lbinylo(),loc[1]);
-  if (loc[1] >= d_lbinyhi()) Kokkos::atomic_fetch_max(&d_lbinyhi(),loc[1] + 1);
-  if (loc[2] < d_lbinzlo()) Kokkos::atomic_fetch_min(&d_lbinzlo(),loc[2]);
-  if (loc[2] >= d_lbinzhi()) Kokkos::atomic_fetch_max(&d_lbinzhi(),loc[2] + 1);
+  if (loc[0] < d_lbinxlo()) Kokkos::atomic_min(&d_lbinxlo(),loc[0]);
+  if (loc[0] >= d_lbinxhi()) Kokkos::atomic_max(&d_lbinxhi(),loc[0] + 1);
+  if (loc[1] < d_lbinylo()) Kokkos::atomic_min(&d_lbinylo(),loc[1]);
+  if (loc[1] >= d_lbinyhi()) Kokkos::atomic_max(&d_lbinyhi(),loc[1] + 1);
+  if (loc[2] < d_lbinzlo()) Kokkos::atomic_min(&d_lbinzlo(),loc[2]);
+  if (loc[2] >= d_lbinzhi()) Kokkos::atomic_max(&d_lbinzhi(),loc[2] + 1);
 
   const int ac = Kokkos::atomic_fetch_add(&(bincount[ibin]), (int)1);
   if (update <= ac) update = ac + 1;
 }
 
 template<class DeviceType>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 void NBinSSAKokkos<DeviceType>::binIDGhostsItem(const int &i, int &update) const
 {
-  const int iAIR = coord2ssaAIR(x(i, 0), x(i, 1), x(i, 2));
+  const int iAIR = coord2ssaAIR(static_cast<double>(x(i, 0)), static_cast<double>(x(i, 1)), static_cast<double>(x(i, 2)));
   binID(i) = iAIR;
   if (iAIR > 0) { // include only ghost atoms in an AIR
     const int ac = Kokkos::atomic_fetch_add(&gbincount[iAIR], (int)1);
@@ -262,6 +295,7 @@ void NBinSSAKokkos<DeviceType>::binIDGhostsItem(const int &i, int &update) const
 
 // An implementation of heapsort without recursion
 template<class DeviceType>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 void NBinSSAKokkos<DeviceType>::sortBin(
       typename AT::t_int_1d gbincount,
@@ -293,12 +327,26 @@ void NBinSSAKokkos<DeviceType>::sortBin(
       child = parent*2+1; /* Find the next child */
     }
     gbins(ibin, parent) = t; /* We save t in the heap */
-  } while(1);
+  } while (true);
+}
+
+/* ----------------------------------------------------------------------
+   convert a pointer to the base class into one to this class, nullptr if
+   it points to an instance of another class.  this must be done here,
+   where the class is explicitly instantiated: elsewhere the dynamic_cast
+   uses a hidden local copy of the type information with the C++ ABI of
+   macOS on arm64, so the linker warns about different visibility settings
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+NBinSSAKokkos<DeviceType> *NBinSSAKokkos<DeviceType>::cast(NBin *ptr)
+{
+  return dynamic_cast<NBinSSAKokkos<DeviceType> *>(ptr);
 }
 
 namespace LAMMPS_NS {
 template class NBinSSAKokkos<LMPDeviceType>;
-#ifdef KOKKOS_ENABLE_CUDA
+#ifdef LMP_KOKKOS_GPU
 template class NBinSSAKokkos<LMPHostType>;
 #endif
 }

@@ -1,7 +1,7 @@
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,35 +16,33 @@
 ------------------------------------------------------------------------- */
 
 #include "compute_plasticity_atom.h"
-#include <cstring>
+
 #include "atom.h"
-#include "update.h"
-#include "modify.h"
 #include "comm.h"
+#include "error.h"
 #include "fix_peri_neigh.h"
 #include "force.h"
 #include "memory.h"
-#include "error.h"
+#include "modify.h"
+#include "update.h"
 
 using namespace LAMMPS_NS;
 
 /* ---------------------------------------------------------------------- */
 
-ComputePlasticityAtom::
-ComputePlasticityAtom(LAMMPS *lmp, int narg, char **arg) :
-  Compute(lmp, narg, arg)
+ComputePlasticityAtom::ComputePlasticityAtom(LAMMPS *lmp, int narg, char **arg) :
+    Compute(lmp, narg, arg), fix_peri_neigh(nullptr)
 {
-  if (narg != 3) error->all(FLERR,"Illegal compute plasticity/atom command");
+  if (narg != 3) error->all(FLERR, "Illegal compute plasticity/atom command");
 
-  if (!force->pair_match("peri/eps",1))
-    error->all(FLERR,"Compute plasticity/atom cannot be used "
-               "with this pair style");
+  if (!force->pair_match("peri/eps", 1))
+    error->all(FLERR, "Compute plasticity/atom cannot be used with this pair style");
 
   peratom_flag = 1;
   size_peratom_cols = 0;
 
   nmax = 0;
-  plasticity = NULL;
+  plasticity = nullptr;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -58,19 +56,16 @@ ComputePlasticityAtom::~ComputePlasticityAtom()
 
 void ComputePlasticityAtom::init()
 {
-  int count = 0;
-  for (int i = 0; i < modify->ncompute; i++)
-    if (strcmp(modify->compute[i]->style,"plasticity/peri") == 0) count++;
-  if (count > 1 && comm->me == 0)
-    error->warning(FLERR,"More than one compute plasticity/atom");
+  if ((comm->me == 0) && (modify->get_compute_by_style("plasticity/atom").size() > 1))
+    error->warning(FLERR, "More than one compute plasticity/atom");
 
   // find associated PERI_NEIGH fix that must exist
 
-  ifix_peri = -1;
-  for (int i = 0; i < modify->nfix; i++)
-    if (strcmp(modify->fix[i]->style,"PERI_NEIGH") == 0) ifix_peri = i;
-  if (ifix_peri == -1)
-    error->all(FLERR,"Compute plasticity/atom requires Peridynamic pair style");
+  auto fixes = modify->get_fix_by_style("PERI_NEIGH");
+  if (fixes.empty())
+    error->all(FLERR, "Compute plasticity/atom requires a peridynamic potential");
+  else
+    fix_peri_neigh = dynamic_cast<FixPeriNeigh *>(fixes.front());
 }
 
 /* ---------------------------------------------------------------------- */
@@ -84,19 +79,22 @@ void ComputePlasticityAtom::compute_peratom()
   if (atom->nmax > nmax) {
     memory->destroy(plasticity);
     nmax = atom->nmax;
-    memory->create(plasticity,nmax,"plasticity/atom:plasticity");
+    memory->create(plasticity, nmax, "plasticity/atom:plasticity");
     vector_atom = plasticity;
   }
 
   // extract plasticity for each atom in group
 
-  double *lambdaValue = ((FixPeriNeigh *) modify->fix[ifix_peri])->lambdaValue;
+  double *lambdaValue = fix_peri_neigh->lambdaValue;
 
   int *mask = atom->mask;
   int nlocal = atom->nlocal;
 
   for (int i = 0; i < nlocal; i++)
-    if (mask[i] & groupbit) plasticity[i] = lambdaValue[i];
+    if (mask[i] & groupbit)
+      plasticity[i] = lambdaValue[i];
+    else
+      plasticity[i] = 0.0;
 }
 
 /* ----------------------------------------------------------------------
@@ -105,6 +103,6 @@ void ComputePlasticityAtom::compute_peratom()
 
 double ComputePlasticityAtom::memory_usage()
 {
-  double bytes = nmax * sizeof(double);
+  double bytes = (double) nmax * sizeof(double);
   return bytes;
 }

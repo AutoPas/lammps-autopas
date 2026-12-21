@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,37 +13,33 @@
 ------------------------------------------------------------------------- */
 
 /* ----------------------------------------------------------------------
-   Contributing author: Stan Moore (SNL)
+   Contributing authors: Stan Moore (SNL)
+                         Mitch Murphy (alphataubio@gmail.com)
 ------------------------------------------------------------------------- */
 
 #include "fix_nh_kokkos.h"
-#include <cstring>
-#include <cstdlib>
-#include <cmath>
-#include "math_extra.h"
-#include "atom.h"
-#include "force.h"
-#include "group.h"
-#include "comm.h"
-#include "neighbor.h"
-#include "irregular.h"
-#include "modify.h"
-#include "fix_deform.h"
-#include "compute.h"
-#include "kspace.h"
-#include "update.h"
-#include "respa.h"
-#include "domain_kokkos.h"
-#include "memory_kokkos.h"
-#include "error.h"
-#include "atom_masks.h"
+
 #include "atom_kokkos.h"
+#include "atom_masks.h"
+#include "compute.h"
+#include "domain_kokkos.h"
+#include "error.h"
+#include "force.h"
+#include "irregular.h"
+#include "kokkos.h"
+#include "kspace.h"
+#include "neighbor.h"
+#include "update.h"
+
+#include <cmath>
+#include <cstring>
 
 using namespace LAMMPS_NS;
 using namespace FixConst;
 
-#define DELTAFLIP 0.1
-#define TILTMAX 1.5
+static constexpr double DELTAFLIP = 0.1;
+static constexpr double TILTMAX = 1.5;
+static constexpr double EPSILON = 1.0e-6;
 
 enum{NOBIAS,BIAS};
 enum{NONE,XYZ,XY,YZ,XZ};
@@ -56,6 +53,7 @@ template<class DeviceType>
 FixNHKokkos<DeviceType>::FixNHKokkos(LAMMPS *lmp, int narg, char **arg) : FixNH(lmp, narg, arg)
 {
   kokkosable = 1;
+  atomKK = (AtomKokkos *)atom;
   domainKK = (DomainKokkos *) domain;
   execution_space = ExecutionSpaceFromDevice<DeviceType>::space;
 
@@ -66,20 +64,17 @@ FixNHKokkos<DeviceType>::FixNHKokkos(LAMMPS *lmp, int narg, char **arg) : FixNH(
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-FixNHKokkos<DeviceType>::~FixNHKokkos()
-{
-
-
-}
-
-/* ---------------------------------------------------------------------- */
-
-template<class DeviceType>
 void FixNHKokkos<DeviceType>::init()
 {
   FixNH::init();
 
-  atomKK->k_mass.modify<LMPHostType>();
+  // warn if the temperature compute is not a KOKKOS style (e.g. set via
+  // fix_modify temp to a non-kk compute): correct but forces per-step syncs.
+  // the pressure compute has no /kk variant, so it is not checked.
+
+  KokkosLMP::warn_nonkokkos_compute(lmp, style, temperature, "temperature");
+
+  atomKK->k_mass.modify_host();
   atomKK->k_mass.sync<DeviceType>();
 }
 
@@ -88,8 +83,21 @@ void FixNHKokkos<DeviceType>::init()
 ------------------------------------------------------------------------- */
 
 template<class DeviceType>
-void FixNHKokkos<DeviceType>::setup(int vflag)
+void FixNHKokkos<DeviceType>::setup(int /*vflag*/)
 {
+  // tdof needed by compute_temp_target()
+
+  if (temperature->kokkosable)
+    t_current = temperature->compute_scalar();
+  else {
+    atomKK->sync(temperature->execution_space,temperature->datamask_read);
+    t_current = temperature->compute_scalar();
+    atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+    atomKK->sync(execution_space,temperature->datamask_modify);
+  }
+
+  tdof = temperature->dof;
+
   // t_target is needed by NPH and NPT in compute_scalar()
   // If no thermostat or using fix nphug,
   // t_target must be defined by other means.
@@ -99,18 +107,26 @@ void FixNHKokkos<DeviceType>::setup(int vflag)
   } else if (pstat_flag) {
 
     // t0 = reference temperature for masses
+    // set equal to either ptemp or the current temperature
     // cannot be done in init() b/c temperature cannot be called there
     // is b/c Modify::init() inits computes after fixes due to dof dependence
-    // guesstimate a unit-dependent t0 if actual T = 0.0
+    // error if T less than 1e-6
     // if it was read in from a restart file, leave it be
 
     if (t0 == 0.0) {
-      atomKK->sync(temperature->execution_space,temperature->datamask_read);
-      t0 = temperature->compute_scalar();
-      atomKK->modified(temperature->execution_space,temperature->datamask_modify);
-      if (t0 == 0.0) {
-        if (strcmp(update->unit_style,"lj") == 0) t0 = 1.0;
-        else t0 = 300.0;
+      if (p_temp_flag) {
+        t0 = p_temp;
+      } else {
+        if (temperature->kokkosable)
+          t0 = temperature->compute_scalar();
+        else {
+          atomKK->sync(temperature->execution_space,temperature->datamask_read);
+          t0 = temperature->compute_scalar();
+          atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+          atomKK->sync(execution_space,temperature->datamask_modify);
+        }
+        if (t0 < EPSILON)
+          error->all(FLERR,"Current temperature too close to zero, consider using ptemp keyword");
       }
     }
     t_target = t0;
@@ -118,9 +134,15 @@ void FixNHKokkos<DeviceType>::setup(int vflag)
 
   if (pstat_flag) compute_press_target();
 
-  atomKK->sync(temperature->execution_space,temperature->datamask_read);
-  t_current = temperature->compute_scalar();
-  atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+  if (temperature->kokkosable)
+    t_current = temperature->compute_scalar();
+  else {
+    atomKK->sync(temperature->execution_space,temperature->datamask_read);
+    t_current = temperature->compute_scalar();
+    atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+    atomKK->sync(execution_space,temperature->datamask_modify);
+  }
+
   tdof = temperature->dof;
 
   if (pstat_flag) {
@@ -179,7 +201,7 @@ void FixNHKokkos<DeviceType>::setup(int vflag)
 ------------------------------------------------------------------------- */
 
 template<class DeviceType>
-void FixNHKokkos<DeviceType>::initial_integrate(int vflag)
+void FixNHKokkos<DeviceType>::initial_integrate(int /*vflag*/)
 {
   // update eta_press_dot
 
@@ -197,16 +219,24 @@ void FixNHKokkos<DeviceType>::initial_integrate(int vflag)
   // compute appropriately coupled elements of mvv_current
 
   if (pstat_flag) {
-    atomKK->sync(temperature->execution_space,temperature->datamask_read);
-    atomKK->modified(temperature->execution_space,temperature->datamask_modify);
-    //atomKK->sync(pressure->execution_space,pressure->datamask_read);
-    //atomKK->modified(pressure->execution_space,pressure->datamask_modify);
+    if (!temperature->kokkosable)
+      atomKK->sync(temperature->execution_space,temperature->datamask_read);
+    if (!pressure->kokkosable)
+      atomKK->sync(pressure->execution_space,pressure->datamask_read);
     if (pstyle == ISO) {
       temperature->compute_scalar();
       pressure->compute_scalar();
     } else {
       temperature->compute_vector();
       pressure->compute_vector();
+    }
+    if (!temperature->kokkosable) {
+      atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+      atomKK->sync(execution_space,temperature->datamask_modify);
+    }
+    if (!pressure->kokkosable) {
+      atomKK->modified(pressure->execution_space,pressure->datamask_modify);
+      atomKK->sync(execution_space,pressure->datamask_modify);
     }
     couple();
     pressure->addstep(update->ntimestep+1);
@@ -251,9 +281,14 @@ void FixNHKokkos<DeviceType>::final_integrate()
   //     since temp->compute() in initial_integrate()
 
   if (which == BIAS && neighbor->ago == 0) {
-    atomKK->sync(temperature->execution_space,temperature->datamask_read);
-    t_current = temperature->compute_scalar();
-    atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+    if (temperature->kokkosable)
+      t_current = temperature->compute_scalar();
+    else {
+      atomKK->sync(temperature->execution_space,temperature->datamask_read);
+      t_current = temperature->compute_scalar();
+      atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+      atomKK->sync(execution_space,temperature->datamask_modify);
+    }
   }
 
   if (pstat_flag) nh_v_press();
@@ -261,18 +296,40 @@ void FixNHKokkos<DeviceType>::final_integrate()
   // compute new T,P after velocities rescaled by nh_v_press()
   // compute appropriately coupled elements of mvv_current
 
-  atomKK->sync(temperature->execution_space,temperature->datamask_read);
-  t_current = temperature->compute_scalar();
-  atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+  if (temperature->kokkosable)
+    t_current = temperature->compute_scalar();
+  else {
+    atomKK->sync(temperature->execution_space,temperature->datamask_read);
+    t_current = temperature->compute_scalar();
+    atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+    atomKK->sync(execution_space,temperature->datamask_modify);
+  }
   tdof = temperature->dof;
 
   if (pstat_flag) {
-    //atomKK->sync(pressure->execution_space,pressure->datamask_read);
-    //atomKK->modified(pressure->execution_space,pressure->datamask_modify);
-    if (pstyle == ISO) pressure->compute_scalar();
-    else {
+    if (pstyle == ISO) {
+      if (!pressure->kokkosable)
+        atomKK->sync(pressure->execution_space,pressure->datamask_read);
+      pressure->compute_scalar();
+      if (!pressure->kokkosable) {
+        atomKK->modified(pressure->execution_space,pressure->datamask_modify);
+        atomKK->sync(execution_space,pressure->datamask_modify);
+      }
+    } else {
+      if (!temperature->kokkosable)
+        atomKK->sync(temperature->execution_space,temperature->datamask_read);
+      if (!pressure->kokkosable)
+        atomKK->sync(pressure->execution_space,pressure->datamask_read);
       temperature->compute_vector();
       pressure->compute_vector();
+      if (!temperature->kokkosable) {
+        atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+        atomKK->sync(execution_space,temperature->datamask_modify);
+      }
+      if (!pressure->kokkosable) {
+        atomKK->modified(pressure->execution_space,pressure->datamask_modify);
+        atomKK->sync(execution_space,pressure->datamask_modify);
+      }
     }
     couple();
     pressure->addstep(update->ntimestep+1);
@@ -298,6 +355,7 @@ void FixNHKokkos<DeviceType>::remap()
 {
   double oldlo,oldhi;
   double expfac;
+  double isofac;
 
   int nlocal = atom->nlocal;
   double *h = domain->h;
@@ -308,18 +366,15 @@ void FixNHKokkos<DeviceType>::remap()
 
   // convert pertinent atoms and rigid bodies to lamda coords
 
-  domainKK->x2lamda(nlocal);
-  //if (allremap) domainKK->x2lamda(nlocal);
-  //else {
-  //  for (i = 0; i < nlocal; i++)
-  //    if (mask[i] & dilate_group_bit)
-  //      domain->x2lamda(x[i],x[i]);
-  //}
+  // the group variants of x2lamda()/lamda2x() run on the device and do their
+  // own sync/modified, so no host round trip of x is needed here
 
-  if (nrigid)
+  if (allremap) domainKK->x2lamda(nlocal);
+  else domainKK->x2lamda(nlocal,dilate_group_bit);
+
+  if (!rfix.empty())
     error->all(FLERR,"Cannot (yet) use rigid bodies with fix nh and Kokkos");
-    //for (i = 0; i < nrigid; i++)
-    //  modify->fix[rfix[i]]->deform(0);
+  // for (auto &ifix : rfix) ifix->deform(0);
 
   // reset global and local box to new size/shape
 
@@ -376,12 +431,15 @@ void FixNHKokkos<DeviceType>::remap()
   // scale diagonal components
   // scale tilt factors with cell, if set
 
+  if (isochoric) isofac = vol_start;
+
   if (p_flag[0]) {
     oldlo = domain->boxlo[0];
     oldhi = domain->boxhi[0];
     expfac = exp(dto*omega_dot[0]);
     domain->boxlo[0] = (oldlo-fixedpoint[0])*expfac + fixedpoint[0];
     domain->boxhi[0] = (oldhi-fixedpoint[0])*expfac + fixedpoint[0];
+    if (isochoric) isofac /= domain->boxhi[0] - domain->boxlo[0];
   }
 
   if (p_flag[1]) {
@@ -390,6 +448,7 @@ void FixNHKokkos<DeviceType>::remap()
     expfac = exp(dto*omega_dot[1]);
     domain->boxlo[1] = (oldlo-fixedpoint[1])*expfac + fixedpoint[1];
     domain->boxhi[1] = (oldhi-fixedpoint[1])*expfac + fixedpoint[1];
+    if (isochoric) isofac /= domain->boxhi[1] - domain->boxlo[1];
     if (scalexy) h[5] *= expfac;
   }
 
@@ -399,8 +458,46 @@ void FixNHKokkos<DeviceType>::remap()
     expfac = exp(dto*omega_dot[2]);
     domain->boxlo[2] = (oldlo-fixedpoint[2])*expfac + fixedpoint[2];
     domain->boxhi[2] = (oldhi-fixedpoint[2])*expfac + fixedpoint[2];
+    if (isochoric) isofac /= domain->boxhi[2] - domain->boxlo[2];
     if (scalexz) h[4] *= expfac;
     if (scaleyz) h[3] *= expfac;
+  }
+
+  // isochoric dimensions: rescale so the reference volume is preserved
+  // pure box arithmetic, identical to the CPU base class
+
+  if (isochoric) {
+
+    // We remove remaining dimensions so that only scale factors are left
+    // in isofac
+
+    for (int i = 0; i < 3; i++) {
+      if (p_isoch[i] || !p_flag[i]) isofac /= (domain->boxhi[i]-domain->boxlo[i]);
+    }
+    int iso_sum = p_isoch[0] + p_isoch[1] + p_isoch[2];
+    if (iso_sum == 2) isofac = sqrt(isofac);
+
+    if (p_isoch[0]) {
+      oldlo = domain->boxlo[0];
+      oldhi = domain->boxhi[0];
+      domain->boxlo[0] = (oldlo-fixedpoint[0])*isofac + fixedpoint[0];
+      domain->boxhi[0] = (oldhi-fixedpoint[0])*isofac + fixedpoint[0];
+    }
+    if (p_isoch[1]) {
+      oldlo = domain->boxlo[1];
+      oldhi = domain->boxhi[1];
+      domain->boxlo[1] = (oldlo-fixedpoint[1])*isofac + fixedpoint[1];
+      domain->boxhi[1] = (oldhi-fixedpoint[1])*isofac + fixedpoint[1];
+      if (scalexy) h[5] *= isofac;
+    }
+    if (p_isoch[2]) {
+      oldlo = domain->boxlo[2];
+      oldhi = domain->boxhi[2];
+      domain->boxlo[2] = (oldlo-fixedpoint[2])*isofac + fixedpoint[2];
+      domain->boxhi[2] = (oldhi-fixedpoint[2])*isofac + fixedpoint[2];
+      if (scalexz) h[4] *= isofac;
+      if (scaleyz) h[3] *= isofac;
+    }
   }
 
   // off-diagonal components, second half
@@ -457,17 +554,10 @@ void FixNHKokkos<DeviceType>::remap()
 
   // convert pertinent atoms and rigid bodies back to box coords
 
-  domainKK->lamda2x(nlocal);
-  //if (allremap) domainKK->lamda2x(nlocal);
-  //else {
-  //  for (i = 0; i < nlocal; i++)
-  //    if (mask[i] & dilate_group_bit)
-  //      domain->lamda2x(x[i],x[i]);
-  //}
+  if (allremap) domainKK->lamda2x(nlocal);
+  else domainKK->lamda2x(nlocal,dilate_group_bit);
 
-  //if (nrigid)
-  //  for (i = 0; i < nrigid; i++)
-  //    modify->fix[rfix[i]]->deform(1);
+  // for (auto &ifix : rfix) ifix->deform(1);
 }
 
 /* ----------------------------------------------------------------------
@@ -482,14 +572,18 @@ void FixNHKokkos<DeviceType>::nh_v_press()
   int nlocal = atomKK->nlocal;
   if (igroup == atomKK->firstgroup) nlocal = atomKK->nfirst;
 
-  factor[0] = exp(-dt4*(omega_dot[0]+mtk_term2));
-  factor[1] = exp(-dt4*(omega_dot[1]+mtk_term2));
-  factor[2] = exp(-dt4*(omega_dot[2]+mtk_term2));
+  factor[0] = static_cast<KK_FLOAT>(exp(-dt4*(omega_dot[0]+mtk_term2)));
+  factor[1] = static_cast<KK_FLOAT>(exp(-dt4*(omega_dot[1]+mtk_term2)));
+  factor[2] = static_cast<KK_FLOAT>(exp(-dt4*(omega_dot[2]+mtk_term2)));
 
   if (which == BIAS) {
-    atomKK->sync(temperature->execution_space,temperature->datamask_read);
-    temperature->remove_bias_all();
-    atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+    if (temperature->kokkosable) temperature->remove_bias_all_kk();
+    else {
+      atomKK->sync(temperature->execution_space,temperature->datamask_read);
+      temperature->remove_bias_all();
+      atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+      atomKK->sync(execution_space,temperature->datamask_modify);
+    }
   }
 
   atomKK->sync(execution_space,V_MASK | MASK_MASK);
@@ -504,15 +598,19 @@ void FixNHKokkos<DeviceType>::nh_v_press()
   atomKK->modified(execution_space,V_MASK);
 
   if (which == BIAS) {
-    atomKK->sync(temperature->execution_space,temperature->datamask_read);
-    temperature->restore_bias_all();
-    atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+    if (temperature->kokkosable) temperature->restore_bias_all_kk();
+    else {
+      atomKK->sync(temperature->execution_space,temperature->datamask_read);
+      temperature->restore_bias_all();
+      atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+      atomKK->sync(execution_space,temperature->datamask_modify);
+    }
   }
-
 }
 
 template<class DeviceType>
 template<int TRICLINIC_FLAG>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 void FixNHKokkos<DeviceType>::operator()(TagFixNH_nh_v_press<TRICLINIC_FLAG>, const int &i) const {
   if (mask[i] & groupbit) {
@@ -520,8 +618,12 @@ void FixNHKokkos<DeviceType>::operator()(TagFixNH_nh_v_press<TRICLINIC_FLAG>, co
     v(i,1) *= factor[1];
     v(i,2) *= factor[2];
     if (TRICLINIC_FLAG) {
-      v(i,0) += -dthalf*(v(i,1)*omega_dot[5] + v(i,2)*omega_dot[4]);
-      v(i,1) += -dthalf*v(i,2)*omega_dot[3];
+      const KK_FLOAT dthalf_kk = static_cast<KK_FLOAT>(dthalf);
+      const KK_FLOAT omega_dot3_kk = static_cast<KK_FLOAT>(omega_dot[3]);
+      const KK_FLOAT omega_dot4_kk = static_cast<KK_FLOAT>(omega_dot[4]);
+      const KK_FLOAT omega_dot5_kk = static_cast<KK_FLOAT>(omega_dot[5]);
+      v(i,0) += -dthalf_kk*(v(i,1)*omega_dot5_kk + v(i,2)*omega_dot4_kk);
+      v(i,1) += -dthalf_kk*v(i,2)*omega_dot3_kk;
     }
     v(i,0) *= factor[0];
     v(i,1) *= factor[1];
@@ -559,21 +661,23 @@ void FixNHKokkos<DeviceType>::nve_v()
 
 template<class DeviceType>
 template<int RMASS>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 void FixNHKokkos<DeviceType>::operator()(TagFixNH_nve_v<RMASS>, const int &i) const {
+  const KK_FLOAT dtf_kk = static_cast<KK_FLOAT>(dtf);
   if (RMASS) {
     if (mask[i] & groupbit) {
-      const F_FLOAT dtfm = dtf / rmass[i];
-      v(i,0) += dtfm*f(i,0);
-      v(i,1) += dtfm*f(i,1);
-      v(i,2) += dtfm*f(i,2);
+      const KK_FLOAT dtfm = dtf_kk / rmass[i];
+      v(i,0) += dtfm*static_cast<KK_FLOAT>(f(i,0));
+      v(i,1) += dtfm*static_cast<KK_FLOAT>(f(i,1));
+      v(i,2) += dtfm*static_cast<KK_FLOAT>(f(i,2));
     }
   } else {
     if (mask[i] & groupbit) {
-      const F_FLOAT dtfm = dtf / mass[type[i]];
-      v(i,0) += dtfm*f(i,0);
-      v(i,1) += dtfm*f(i,1);
-      v(i,2) += dtfm*f(i,2);
+      const KK_FLOAT dtfm = dtf_kk / mass[type[i]];
+      v(i,0) += dtfm*static_cast<KK_FLOAT>(f(i,0));
+      v(i,1) += dtfm*static_cast<KK_FLOAT>(f(i,1));
+      v(i,2) += dtfm*static_cast<KK_FLOAT>(f(i,2));
     }
   }
 }
@@ -586,7 +690,6 @@ template<class DeviceType>
 void FixNHKokkos<DeviceType>::nve_x()
 {
   atomKK->sync(execution_space,X_MASK | V_MASK | MASK_MASK);
-  atomKK->modified(execution_space,X_MASK);
 
   x = atomKK->k_x.view<DeviceType>();
   v = atomKK->k_v.view<DeviceType>();
@@ -599,15 +702,23 @@ void FixNHKokkos<DeviceType>::nve_x()
   copymode = 1;
   Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType, TagFixNH_nve_x>(0,nlocal),*this);
   copymode = 0;
+
+  // claim the coordinates after the kernel has written them, not before: a
+  // claim made up front can be taken by a copy that runs in between, which
+  // leaves the coordinates this kernel writes unclaimed
+
+  atomKK->modified(execution_space,X_MASK);
 }
 
 template<class DeviceType>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 void FixNHKokkos<DeviceType>::operator()(TagFixNH_nve_x, const int &i) const {
+  const KK_FLOAT dtv_kk = static_cast<KK_FLOAT>(dtv);
   if (mask[i] & groupbit) {
-    x(i,0) += dtv * v(i,0);
-    x(i,1) += dtv * v(i,1);
-    x(i,2) += dtv * v(i,2);
+    x(i,0) += dtv_kk * v(i,0);
+    x(i,1) += dtv_kk * v(i,1);
+    x(i,2) += dtv_kk * v(i,2);
   }
 }
 
@@ -624,9 +735,13 @@ void FixNHKokkos<DeviceType>::nh_v_temp()
   if (igroup == atomKK->firstgroup) nlocal = atomKK->nfirst;
 
   if (which == BIAS) {
-    atomKK->sync(temperature->execution_space,temperature->datamask_read);
-    temperature->remove_bias_all();
-    atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+    if (temperature->kokkosable) temperature->remove_bias_all_kk();
+    else {
+      atomKK->sync(temperature->execution_space,temperature->datamask_read);
+      temperature->remove_bias_all();
+      atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+      atomKK->sync(execution_space,temperature->datamask_modify);
+    }
   }
 
   atomKK->sync(execution_space,V_MASK | MASK_MASK);
@@ -638,19 +753,25 @@ void FixNHKokkos<DeviceType>::nh_v_temp()
   atomKK->modified(execution_space,V_MASK);
 
   if (which == BIAS) {
-    atomKK->sync(temperature->execution_space,temperature->datamask_read);
-    temperature->restore_bias_all();
-    atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+    if (temperature->kokkosable) temperature->restore_bias_all_kk();
+    else {
+      atomKK->sync(temperature->execution_space,temperature->datamask_read);
+      temperature->restore_bias_all();
+      atomKK->modified(temperature->execution_space,temperature->datamask_modify);
+      atomKK->sync(execution_space,temperature->datamask_modify);
+    }
   }
 }
 
 template<class DeviceType>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 void FixNHKokkos<DeviceType>::operator()(TagFixNH_nh_v_temp, const int &i) const {
+  const KK_FLOAT factor_eta_kk = static_cast<KK_FLOAT>(factor_eta);
   if (mask[i] & groupbit) {
-    v(i,0) *= factor_eta;
-    v(i,1) *= factor_eta;
-    v(i,2) *= factor_eta;
+    v(i,0) *= factor_eta_kk;
+    v(i,1) *= factor_eta_kk;
+    v(i,2) *= factor_eta_kk;
   }
 }
 
@@ -735,8 +856,7 @@ void FixNHKokkos<DeviceType>::pre_exchange()
 
 namespace LAMMPS_NS {
 template class FixNHKokkos<LMPDeviceType>;
-#ifdef KOKKOS_ENABLE_CUDA
+#ifdef LMP_KOKKOS_GPU
 template class FixNHKokkos<LMPHostType>;
 #endif
 }
-

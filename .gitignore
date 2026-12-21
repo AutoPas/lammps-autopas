@@ -10,9 +10,13 @@
 !*.d/
 *.x
 *.exe
+*.sif
 *.dll
 *.pyc
+*.whl
+a.out
 __pycache__
+.ipynb_checkpoints
 
 Obj_*
 log.lammps
@@ -27,6 +31,7 @@ vgcore.*
 .vagrant
 \#*#
 .#*
+.vscode
 
 .DS_Store
 .DS_Store?
@@ -35,15 +40,39 @@ vgcore.*
 .Trashes
 ehthumbs.db
 Thumbs.db
-.clang-format
+.lammps_history
+.vs
 
 #cmake
 /build*
 /cmake-build*
-/CMakeCache.txt
-/CMakeFiles/
+CMakeCache.txt
+CMakeFiles
 /Makefile
-/cmake_install.cmake
+Testing
+Temporary
+cmake_install.cmake
 /lmp
+out/Debug
+out/RelWithDebInfo
+out/Release
+out/x86
+out/x64
+src/Makefile.package-e
+src/Makefile.package.settings-e
+/cmake/build/x64-Debug-Clang
+/install/x64-GUI-MSVC
+/install
+/NewTest
 .idea/
 cmake/cmake-build-*/**
+/test
+/dev
+.Rhistory
+
+# Claude code generated/maintained files
+/CLAUDE.md
+/plans
+/CLAUDE.local.md
+/.claude/settings.local.json
+/.claude/scheduled_tasks.lock

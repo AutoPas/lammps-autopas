@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,13 +12,14 @@
 ------------------------------------------------------------------------- */
 
 #ifdef FIX_CLASS
-
-FixStyle(nve/kk,FixNVEKokkos<LMPDeviceType>)
-FixStyle(nve/kk/device,FixNVEKokkos<LMPDeviceType>)
-FixStyle(nve/kk/host,FixNVEKokkos<LMPHostType>)
-
+// clang-format off
+FixStyle(nve/kk,FixNVEKokkos<LMPDeviceType>);
+FixStyle(nve/kk/device,FixNVEKokkos<LMPDeviceType>);
+FixStyle(nve/kk/host,FixNVEKokkos<LMPHostType>);
+// clang-format on
 #else
 
+// clang-format off
 #ifndef LMP_FIX_NVE_KOKKOS_H
 #define LMP_FIX_NVE_KOKKOS_H
 
@@ -31,39 +32,52 @@ template<class DeviceType>
 class FixNVEKokkos;
 
 template <class DeviceType, int RMass>
-class FixNVEKokkosInitialIntegrateFunctor;
+struct FixNVEKokkosInitialIntegrateFunctor;
+
 template <class DeviceType, int RMass>
-class FixNVEKokkosFinalIntegrateFunctor;
+struct FixNVEKokkosFinalIntegrateFunctor;
 
 template<class DeviceType>
 class FixNVEKokkos : public FixNVE {
  public:
-  FixNVEKokkos(class LAMMPS *, int, char **);
-  ~FixNVEKokkos() {}
-  void cleanup_copy();
-  void init();
-  void initial_integrate(int);
-  void final_integrate();
+  typedef ArrayTypes<DeviceType> AT;
 
+  FixNVEKokkos(class LAMMPS *, int, char **);
+
+  void cleanup_copy();
+  void init() override;
+  void initial_integrate(int) override;
+  void final_integrate() override;
+  void fused_integrate(int) override;
+
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void initial_integrate_item(int) const;
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void initial_integrate_rmass_item(int) const;
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void final_integrate_item(int) const;
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void final_integrate_rmass_item(int) const;
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void fused_integrate_item(int) const;
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void fused_integrate_rmass_item(int) const;
 
  private:
 
-
-  typename ArrayTypes<DeviceType>::t_x_array x;
-  typename ArrayTypes<DeviceType>::t_v_array v;
-  typename ArrayTypes<DeviceType>::t_f_array_const f;
-  typename ArrayTypes<DeviceType>::t_float_1d rmass;
-  typename ArrayTypes<DeviceType>::t_float_1d mass;
-  typename ArrayTypes<DeviceType>::t_int_1d type;
-  typename ArrayTypes<DeviceType>::t_int_1d mask;
+  typename AT::t_kkfloat_1d_3_lr x;
+  typename AT::t_kkfloat_1d_3 v;
+  typename AT::t_kkacc_1d_3_const f;
+  typename AT::t_kkfloat_1d rmass;
+  typename AT::t_kkfloat_1d mass;
+  typename AT::t_int_1d type;
+  typename AT::t_int_1d mask;
 };
 
 template <class DeviceType, int RMass>
@@ -73,6 +87,7 @@ struct FixNVEKokkosInitialIntegrateFunctor  {
 
   FixNVEKokkosInitialIntegrateFunctor(FixNVEKokkos<DeviceType>* c_ptr):
   c(*c_ptr) {c.cleanup_copy();};
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void operator()(const int i) const {
     if (RMass) c.initial_integrate_rmass_item(i);
@@ -87,10 +102,28 @@ struct FixNVEKokkosFinalIntegrateFunctor  {
 
   FixNVEKokkosFinalIntegrateFunctor(FixNVEKokkos<DeviceType>* c_ptr):
   c(*c_ptr) {c.cleanup_copy();};
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void operator()(const int i) const {
     if (RMass) c.final_integrate_rmass_item(i);
     else c.final_integrate_item(i);
+  }
+};
+
+template <class DeviceType, int RMass>
+struct FixNVEKokkosFusedIntegrateFunctor  {
+  typedef DeviceType  device_type ;
+  FixNVEKokkos<DeviceType> c;
+
+  FixNVEKokkosFusedIntegrateFunctor(FixNVEKokkos<DeviceType>* c_ptr):
+  c(*c_ptr) {c.cleanup_copy();};
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void operator()(const int i) const {
+    if (RMass)
+      c.fused_integrate_rmass_item(i);
+    else
+      c.fused_integrate_item(i);
   }
 };
 
@@ -99,12 +132,3 @@ struct FixNVEKokkosFinalIntegrateFunctor  {
 #endif
 #endif
 
-/* ERROR/WARNING messages:
-
-E: Illegal ... command
-
-Self-explanatory.  Check the input script syntax and compare to the
-documentation for the command.  You can use -echo screen as a
-command-line option when running LAMMPS to see the offending line.
-
-*/

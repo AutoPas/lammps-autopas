@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,35 +17,34 @@
 ------------------------------------------------------------------------- */
 
 #include "pair_lj_long_dipole_long.h"
-#include <mpi.h>
-#include <cmath>
-#include <cstring>
-#include "math_const.h"
-#include "math_vector.h"
+
 #include "atom.h"
 #include "comm.h"
-#include "neighbor.h"
-#include "neigh_list.h"
+#include "error.h"
+#include "ewald_const.h"
 #include "force.h"
 #include "kspace.h"
-#include "update.h"
+#include "math_const.h"
+#include "math_extra.h"
 #include "memory.h"
-#include "error.h"
+#include "neigh_list.h"
+#include "neighbor.h"
+#include "update.h"
+
+#include <cmath>
+#include <cstring>
 
 using namespace LAMMPS_NS;
 using namespace MathConst;
-
-#define EWALD_F   1.12837917
-#define EWALD_P   0.3275911
-#define A1        0.254829592
-#define A2       -0.284496736
-#define A3        1.421413741
-#define A4       -1.453152027
-#define A5        1.061405429
+using namespace MathExtra;
+using namespace EwaldConst;
 
 // ----------------------------------------------------------------------
 
-PairLJLongDipoleLong::PairLJLongDipoleLong(LAMMPS *lmp) : Pair(lmp)
+PairLJLongDipoleLong::PairLJLongDipoleLong(LAMMPS *lmp) :
+    Pair(lmp), cut_lj(nullptr), cut_lj_read(nullptr), cut_ljsq(nullptr), epsilon_read(nullptr),
+    epsilon(nullptr), sigma_read(nullptr), sigma(nullptr), lj1(nullptr), lj2(nullptr),
+    lj3(nullptr), lj4(nullptr), offset(nullptr), cut_respa(nullptr)
 {
   dispersionflag = ewaldflag = dipoleflag = 1;
   respa_enable = 0;
@@ -55,44 +55,45 @@ PairLJLongDipoleLong::PairLJLongDipoleLong(LAMMPS *lmp) : Pair(lmp)
 // global settings
 // ----------------------------------------------------------------------
 
-void PairLJLongDipoleLong::options(char **arg, int order)
+void PairLJLongDipoleLong::options(char **arg, int mask)
 {
-  const char *option[] = {"long", "cut", "off", NULL};
-  int i;
-
   if (!*arg) error->all(FLERR,"Illegal pair_style lj/long/dipole/long command");
-  for (i=0; option[i]&&strcmp(arg[0], option[i]); ++i);
-  switch (i) {
-    default: error->all(FLERR,"Illegal pair_style lj/long/dipole/long command");
-    case 0: ewald_order |= 1<<order; break;             // set kspace r^-order
-    case 2: ewald_off |= 1<<order;                      // turn r^-order off
-    case 1: break;
-  }
+
+  // "long" : treat this interaction with the long-range (k-space) solver
+  // "cut"  : plain real-space cutoff (default, leaves both flags clear)
+  // "off"  : interaction disabled
+
+  if (strcmp(*arg,"long") == 0) ewald_order |= mask;
+  else if (strcmp(*arg,"off") == 0) ewald_off |= mask;
+  else if (strcmp(*arg,"cut") != 0)
+    error->all(FLERR,"Illegal pair_style lj/long/dipole/long command");
 }
 
 void PairLJLongDipoleLong::settings(int narg, char **arg)
 {
   if (narg != 3 && narg != 4) error->all(FLERR,"Illegal pair_style command");
 
-  ewald_off = 0;
   ewald_order = 0;
-  options(arg, 6);
-  options(++arg, 3);
-  options(arg, 1);
-  if (!comm->me && ewald_order&(1<<6))
-    error->warning(FLERR,"Geometric mixing assumed for 1/r^6 coefficients");
-  if (!comm->me && ewald_order==((1<<3)|(1<<6)))
-    error->warning(FLERR,
-                   "Using largest cut-off for lj/long/dipole/long long long");
+  ewald_off = 0;
+
+  options(arg, EWALD_DISP);
+  options(++arg, EWALD_DIPOLE);
+  options(arg, EWALD_COUL);
+
+  if (!comm->me && ewald_order & EWALD_DISP)
+    error->warning(FLERR,"Geometric mixing assumed for 1/r^6 coefficients" + utils::errorurl(21));
+  if (!comm->me && ewald_order == (EWALD_DIPOLE | EWALD_DISP))
+    error->warning(FLERR,"Using largest cut-off for lj/long/dipole/long long long");
   if (!*(++arg))
-    error->all(FLERR,"Cut-offs missing in pair_style lj/long/dipole/long");
-  if (!((ewald_order^ewald_off)&(1<<3)))
-    error->all(FLERR,
-               "Coulombic cut not supported in pair_style lj/long/dipole/long");
-  cut_lj_global = force->numeric(FLERR,*(arg++));
-  if (narg == 4 && (ewald_order==74))
+    error->all(FLERR,"Cutoffs missing in pair_style lj/long/dipole/long");
+  if (!((ewald_order^ewald_off) & EWALD_DISP))
+    dispersionflag = 0;
+  if (!((ewald_order^ewald_off) & EWALD_DIPOLE))
+    error->all(FLERR,"Coulombic cut not supported in pair_style lj/long/dipole/long");
+  cut_lj_global = utils::numeric(FLERR,*(arg++),false,lmp);
+  if (narg == 4 && (ewald_order == (EWALD_COUL | EWALD_DIPOLE | EWALD_DISP)))
     error->all(FLERR,"Only one cut-off allowed when requesting all long");
-  if (narg == 4) cut_coul = force->numeric(FLERR,*(arg++));
+  if (narg == 4) cut_coul = utils::numeric(FLERR,*(arg++),false,lmp);
   else cut_coul = cut_lj_global;
 
   if (allocated) {                                      // reset explicit cuts
@@ -165,18 +166,20 @@ void PairLJLongDipoleLong::allocate()
 
 void *PairLJLongDipoleLong::extract(const char *id, int &dim)
 {
-  const char *ids[] = {
-    "B", "sigma", "epsilon", "ewald_order", "ewald_cut", "ewald_mix",
-    "cut_coul", "cut_vdwl", NULL};
-  void *ptrs[] = {
-    lj4, sigma, epsilon, &ewald_order, &cut_coul, &mix_flag, &cut_coul,
-    &cut_lj_global, NULL};
-  int i;
+  // per-type-pair arrays are 2d, scalars are 0d
 
-  for (i=0; ids[i]&&strcmp(ids[i], id); ++i);
-  if (i <= 2) dim = 2;
-  else dim = 0;
-  return ptrs[i];
+  dim = 2;
+  if (strcmp(id,"B") == 0) return (void *) lj4;
+  if (strcmp(id,"sigma") == 0) return (void *) sigma;
+  if (strcmp(id,"epsilon") == 0) return (void *) epsilon;
+
+  dim = 0;
+  if (strcmp(id,"ewald_order") == 0) return (void *) &ewald_order;
+  if (strcmp(id,"ewald_cut") == 0) return (void *) &cut_coul;
+  if (strcmp(id,"ewald_mix") == 0) return (void *) &mix_flag;
+  if (strcmp(id,"cut_coul") == 0) return (void *) &cut_coul;
+  if (strcmp(id,"cut_vdwl") == 0) return (void *) &cut_lj_global;
+  return nullptr;
 }
 
 /* ----------------------------------------------------------------------
@@ -186,18 +189,18 @@ void *PairLJLongDipoleLong::extract(const char *id, int &dim)
 void PairLJLongDipoleLong::coeff(int narg, char **arg)
 {
   if (narg < 4 || narg > 5)
-    error->all(FLERR,"Incorrect args for pair coefficients");
+    error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
   if (!allocated) allocate();
 
   int ilo,ihi,jlo,jhi;
-  force->bounds(FLERR,arg[0],atom->ntypes,ilo,ihi);
-  force->bounds(FLERR,arg[1],atom->ntypes,jlo,jhi);
+  utils::bounds(FLERR,arg[0],1,atom->ntypes,ilo,ihi,error);
+  utils::bounds(FLERR,arg[1],1,atom->ntypes,jlo,jhi,error);
 
-  double epsilon_one = force->numeric(FLERR,arg[2]);
-  double sigma_one = force->numeric(FLERR,arg[3]);
+  double epsilon_one = utils::numeric(FLERR,arg[2],false,lmp);
+  double sigma_one = utils::numeric(FLERR,arg[3],false,lmp);
 
   double cut_lj_one = cut_lj_global;
-  if (narg == 5) cut_lj_one = force->numeric(FLERR,arg[4]);
+  if (narg == 5) cut_lj_one = utils::numeric(FLERR,arg[4],false,lmp);
 
   int count = 0;
   for (int i = ilo; i <= ihi; i++) {
@@ -210,7 +213,7 @@ void PairLJLongDipoleLong::coeff(int narg, char **arg)
     }
   }
 
-  if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients");
+  if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
 }
 
 /* ----------------------------------------------------------------------
@@ -219,42 +222,34 @@ void PairLJLongDipoleLong::coeff(int narg, char **arg)
 
 void PairLJLongDipoleLong::init_style()
 {
-  const char *style3[] = {"ewald/disp", NULL};
-  const char *style6[] = {"ewald/disp", NULL};
-  int i;
-
   if (strcmp(update->unit_style,"electron") == 0)
     error->all(FLERR,"Cannot (yet) use 'electron' units with dipoles");
 
   // require an atom style with charge defined
 
-  if (!atom->q_flag && (ewald_order&(1<<1)))
+  if (!atom->q_flag && (ewald_order & EWALD_COUL))
     error->all(FLERR,
-        "Invoking coulombic in pair style lj/long/dipole/long requires atom attribute q");
-  if (!atom->mu && (ewald_order&(1<<3)))
-    error->all(FLERR,"Pair lj/long/dipole/long requires atom attributes mu, torque");
-  if (!atom->torque && (ewald_order&(1<<3)))
+               "Invoking coulombic in pair style lj/long/dipole/long requires atom attribute q");
+  if (!atom->mu_flag || !atom->torque_flag)
     error->all(FLERR,"Pair lj/long/dipole/long requires atom attributes mu, torque");
 
-  neighbor->request(this,instance_me);
+  neighbor->add_request(this);
 
   cut_coulsq = cut_coul * cut_coul;
 
   // ensure use of KSpace long-range solver, set g_ewald
 
-  if (ewald_order&(1<<3)) {                             // r^-1 kspace
-    if (force->kspace == NULL)
+  if (ewald_order & EWALD_DIPOLE) {                     // r^-1 kspace
+    if (force->kspace == nullptr)
       error->all(FLERR,"Pair style requires a KSpace style");
-    for (i=0; style3[i]&&strcmp(force->kspace_style, style3[i]); ++i);
-    if (!style3[i])
-      error->all(FLERR,"Pair style requires use of kspace_style ewald/disp");
+    if (!force->kspace->dipoleflag)
+      error->all(FLERR,"Pair style requires use of kspace_style with dipole support");
   }
-  if (ewald_order&(1<<6)) {                             // r^-6 kspace
-    if (force->kspace == NULL)
+  if (ewald_order & EWALD_DISP) {                       // r^-6 kspace
+    if (force->kspace == nullptr)
       error->all(FLERR,"Pair style requires a KSpace style");
-    for (i=0; style6[i]&&strcmp(force->kspace_style, style6[i]); ++i);
-    if (!style6[i])
-      error->all(FLERR,"Pair style requires use of kspace_style ewald/disp");
+    if (!force->kspace->dispersionflag)
+      error->all(FLERR,"Pair style requires use of kspace_style with dispersion support");
   }
   if (force->kspace) g_ewald = force->kspace->g_ewald;
 }
@@ -265,11 +260,11 @@ void PairLJLongDipoleLong::init_style()
 
 double PairLJLongDipoleLong::init_one(int i, int j)
 {
-  if ((ewald_order&(1<<6))||(setflag[i][j] == 0)) {
+  if ((ewald_order & EWALD_DISP)||(setflag[i][j] == 0)) {
     epsilon[i][j] = mix_energy(epsilon_read[i][i],epsilon_read[j][j],
                                sigma_read[i][i],sigma_read[j][j]);
     sigma[i][j] = mix_distance(sigma_read[i][i],sigma_read[j][j]);
-    if (ewald_order&(1<<6))
+    if (ewald_order & EWALD_DISP)
       cut_lj[i][j] = cut_lj_global;
     else
       cut_lj[i][j] = mix_distance(cut_lj_read[i][i],cut_lj_read[j][j]);
@@ -344,13 +339,13 @@ void PairLJLongDipoleLong::read_restart(FILE *fp)
   int me = comm->me;
   for (i = 1; i <= atom->ntypes; i++)
     for (j = i; j <= atom->ntypes; j++) {
-      if (me == 0) fread(&setflag[i][j],sizeof(int),1,fp);
+      if (me == 0) utils::sfread(FLERR,&setflag[i][j],sizeof(int),1,fp,nullptr,error);
       MPI_Bcast(&setflag[i][j],1,MPI_INT,0,world);
       if (setflag[i][j]) {
         if (me == 0) {
-          fread(&epsilon_read[i][j],sizeof(double),1,fp);
-          fread(&sigma_read[i][j],sizeof(double),1,fp);
-          fread(&cut_lj_read[i][j],sizeof(double),1,fp);
+          utils::sfread(FLERR,&epsilon_read[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&sigma_read[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&cut_lj_read[i][j],sizeof(double),1,fp,nullptr,error);
         }
         MPI_Bcast(&epsilon_read[i][j],1,MPI_DOUBLE,0,world);
         MPI_Bcast(&sigma_read[i][j],1,MPI_DOUBLE,0,world);
@@ -370,6 +365,8 @@ void PairLJLongDipoleLong::write_restart_settings(FILE *fp)
   fwrite(&offset_flag,sizeof(int),1,fp);
   fwrite(&mix_flag,sizeof(int),1,fp);
   fwrite(&ewald_order,sizeof(int),1,fp);
+  fwrite(&ewald_off,sizeof(int),1,fp);
+  fwrite(&dispersionflag,sizeof(int),1,fp);
 }
 
 /* ----------------------------------------------------------------------
@@ -379,17 +376,21 @@ void PairLJLongDipoleLong::write_restart_settings(FILE *fp)
 void PairLJLongDipoleLong::read_restart_settings(FILE *fp)
 {
   if (comm->me == 0) {
-    fread(&cut_lj_global,sizeof(double),1,fp);
-    fread(&cut_coul,sizeof(double),1,fp);
-    fread(&offset_flag,sizeof(int),1,fp);
-    fread(&mix_flag,sizeof(int),1,fp);
-    fread(&ewald_order,sizeof(int),1,fp);
+    utils::sfread(FLERR,&cut_lj_global,sizeof(double),1,fp,nullptr,error);
+    utils::sfread(FLERR,&cut_coul,sizeof(double),1,fp,nullptr,error);
+    utils::sfread(FLERR,&offset_flag,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&mix_flag,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&ewald_order,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&ewald_off,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&dispersionflag,sizeof(int),1,fp,nullptr,error);
   }
   MPI_Bcast(&cut_lj_global,1,MPI_DOUBLE,0,world);
   MPI_Bcast(&cut_coul,1,MPI_DOUBLE,0,world);
   MPI_Bcast(&offset_flag,1,MPI_INT,0,world);
   MPI_Bcast(&mix_flag,1,MPI_INT,0,world);
   MPI_Bcast(&ewald_order,1,MPI_INT,0,world);
+  MPI_Bcast(&ewald_off,1,MPI_INT,0,world);
+  MPI_Bcast(&dispersionflag,1,MPI_INT,0,world);
 }
 
 /* ----------------------------------------------------------------------
@@ -403,10 +404,11 @@ void PairLJLongDipoleLong::compute(int eflag, int vflag)
 
   ev_init(eflag,vflag);
 
-  double **x = atom->x, *x0 = x[0];
-  double **mu = atom->mu, *mu0 = mu[0], *imu, *jmu;
-  double **tq = atom->torque, *tq0 = tq[0], *tqi;
-  double **f = atom->f, *f0 = f[0], *fi = f0, fx, fy, fz;
+  double **x = atom->x;
+  double **mu = atom->mu;
+  double **tq = atom->torque;
+  double **f = atom->f;
+  double fx, fy, fz;
   double *q = atom->q, qi = 0, qj;
   int *type = atom->type;
   int nlocal = atom->nlocal;
@@ -415,54 +417,60 @@ void PairLJLongDipoleLong::compute(int eflag, int vflag)
   int newton_pair = force->newton_pair;
   double qqrd2e = force->qqrd2e;
 
-  int i, j;
-  int order3 = ewald_order&(1<<3), order6 = ewald_order&(1<<6);
-  int *ineigh, *ineighn, *jneigh, *jneighn, typei, typej, ni;
-  double *cutsqi, *cut_ljsqi, *lj1i, *lj2i, *lj3i, *lj4i, *offseti;
+  int i, j, ii, jj, typei, typej, ni;
+  int order3 = ewald_order & EWALD_DIPOLE, order6 = ewald_order & EWALD_DISP;
+  int inum = list->inum;
+  int *ilist = list->ilist;
+  int *numneigh = list->numneigh;
+  int **firstneigh = list->firstneigh;
+  double *cutsqi, *cut_ljsqi, *lj1i, *lj2i, *lj3i, *lj4i, *offseti, *tqi;
   double rsq, r2inv, force_coul, force_lj;
   double g2 = g_ewald*g_ewald, g6 = g2*g2*g2, g8 = g6*g2;
   double B0, B1, B2, B3, G0, G1, G2, mudi, mudj, muij;
-  vector force_d = VECTOR_NULL, ti = VECTOR_NULL, tj = VECTOR_NULL;
-  vector mui, muj, xi, d;
+  double mui[3], muj[3] = {0.0, 0.0, 0.0}, xi[3], d[3];
 
   double C1 = 2.0 * g_ewald / MY_PIS;
   double C2 = 2.0 * g2 * C1;
   double C3 = 2.0 * g2 * C2;
 
-  ineighn = (ineigh = list->ilist)+list->inum;
-
-  for (; ineigh<ineighn; ++ineigh) {                    // loop over all neighs
-    i = *ineigh; fi = f0+3*i; tqi = tq0+3*i;
+  for (ii = 0; ii < inum; ii++) {                       // loop over all neighs
+    i = ilist[ii];
+    tqi = tq[i];
     qi = q[i];                          // initialize constants
-    offseti = offset[typei = type[i]];
+    typei = type[i];
+    offseti = offset[typei];
     lj1i = lj1[typei]; lj2i = lj2[typei]; lj3i = lj3[typei]; lj4i = lj4[typei];
     cutsqi = cutsq[typei]; cut_ljsqi = cut_ljsq[typei];
-    memcpy(xi, x0+(i+(i<<1)), sizeof(vector));
-    memcpy(mui, imu = mu0+(i<<2), sizeof(vector));
+    xi[0] = x[i][0]; xi[1] = x[i][1]; xi[2] = x[i][2];
+    mui[0] = mu[i][0]; mui[1] = mu[i][1]; mui[2] = mu[i][2];
 
-    jneighn = (jneigh = list->firstneigh[i])+list->numneigh[i];
+    int *jlist = firstneigh[i];
+    int jnum = numneigh[i];
 
-    for (; jneigh<jneighn; ++jneigh) {                  // loop over neighbors
-      j = *jneigh;
+    for (jj = 0; jj < jnum; jj++) {                     // loop over neighbors
+      j = jlist[jj];
       ni = sbmask(j);                                   // special index
       j &= NEIGHMASK;
 
-      { double *xj = x0+(j+(j<<1));
-        d[0] = xi[0] - xj[0];                           // pair vector
-        d[1] = xi[1] - xj[1];
-        d[2] = xi[2] - xj[2]; }
+      d[0] = xi[0] - x[j][0];                           // pair vector
+      d[1] = xi[1] - x[j][1];
+      d[2] = xi[2] - x[j][2];
 
-      if ((rsq = vec_dot(d, d)) >= cutsqi[typej = type[j]]) continue;
+      rsq = dot3(d, d);
+      typej = type[j];
+      if (rsq >= cutsqi[typej]) continue;
       r2inv = 1.0/rsq;
 
+      double force_d[3] = {0.0,0.0,0.0}, ti[3] = {0.0,0.0,0.0}, tj[3] = {0.0,0.0,0.0};
+
       if (order3 && (rsq < cut_coulsq)) {               // dipole
-        memcpy(muj, jmu = mu0+(j<<2), sizeof(vector));
+        muj[0] = mu[j][0]; muj[1] = mu[j][1]; muj[2] = mu[j][2];
         {                                               // series real space
           double r = sqrt(rsq);
-          double x = g_ewald*r;
-          double f = exp(-x*x)*qqrd2e;
+          double grij = g_ewald*r;
+          double f = exp(-grij*grij)*qqrd2e;
 
-          B0 = 1.0/(1.0+EWALD_P*x);                     // eqn 2.8
+          B0 = 1.0/(1.0+EWALD_P*grij);                  // eqn 2.8
           B0 *= ((((A5*B0+A4)*B0+A3)*B0+A2)*B0+A1)*f/r;
           B1 = (B0 + C1 * f) * r2inv;
           B2 = (3.0*B1 + C2 * f) * r2inv;
@@ -490,18 +498,18 @@ void PairLJLongDipoleLong::compute(int eflag, int vflag)
           if (eflag) ecoul = G0*B0+G1*B1+G2*B2;
           if (ni > 0) {                                 // adj part, eqn 2.13
             force_coul -= (f = qqrd2e*(1.0-special_coul[ni])/r)*(
-                (3.0*G1+15.0*G2*r2inv)*r2inv+G0)*r2inv;
+              (3.0*G1+15.0*G2*r2inv)*r2inv+G0)*r2inv;
             if (eflag)
               ecoul -= f*((G1+3.0*G2*r2inv)*r2inv+G0);
             B1 -= f*r2inv;
           }
           B0 = mudj+qj*B1; B3 = -qi*B1+mudi;            // position independent
-      if (ni > 0) B0 -= f*3.0*mudj*r2inv*r2inv/B2;
-      if (ni > 0) B3 -= f*3.0*mudi*r2inv*r2inv/B2;
+          if (ni > 0) B0 -= f*3.0*mudj*r2inv*r2inv/B2;
+          if (ni > 0) B3 -= f*3.0*mudi*r2inv*r2inv/B2;
           force_d[0] = B0*mui[0]+B3*muj[0];             // force contribs
           force_d[1] = B0*mui[1]+B3*muj[1];
           force_d[2] = B0*mui[2]+B3*muj[2];
-      if (ni > 0) {
+          if (ni > 0) {
             ti[0] -= f*(3.0*mudj*r2inv*r2inv*d[0]/B2+(qj*r2inv*d[0]-muj[0]*r2inv));
             ti[1] -= f*(3.0*mudj*r2inv*r2inv*d[1]/B2+(qj*r2inv*d[1]-muj[1]*r2inv));
             ti[2] -= f*(3.0*mudj*r2inv*r2inv*d[2]/B2+(qj*r2inv*d[2]-muj[2]*r2inv));
@@ -510,7 +518,7 @@ void PairLJLongDipoleLong::compute(int eflag, int vflag)
               tj[1] -= f*(3.0*mudi*r2inv*r2inv*d[1]/B2-(qi*r2inv*d[1]+mui[1]*r2inv));
               tj[2] -= f*(3.0*mudi*r2inv*r2inv*d[2]/B2-(qi*r2inv*d[2]+mui[2]*r2inv));
             }
-      }
+          }
         }                                               // table real space
       } else {
         force_coul = ecoul = 0.0;
@@ -519,143 +527,60 @@ void PairLJLongDipoleLong::compute(int eflag, int vflag)
 
       if (rsq < cut_ljsqi[typej]) {                     // lj
         if (order6) {                                   // long-range lj
-          double rn = r2inv*r2inv*r2inv;
-          double x2 = g2*rsq, a2 = 1.0/x2;
-          x2 = a2*exp(-x2)*lj4i[typej];
-          if (ni < 0) {
-            force_lj =
-              (rn*=rn)*lj1i[typej]-g8*(((6.0*a2+6.0)*a2+3.0)*a2+1.0)*x2*rsq;
-            if (eflag) evdwl = rn*lj3i[typej]-g6*((a2+1.0)*a2+0.5)*x2;
+          double r6inv = r2inv*r2inv*r2inv;
+          double r12inv = r6inv*r6inv;
+          double gr2 = g2*rsq, a2 = 1.0/gr2;
+          double expterm = a2*exp(-gr2)*lj4i[typej];      // damped 1/r^6 reciprocal term
+          double g6term = g6*((a2+1.0)*a2+0.5)*expterm;
+          double g8term = g8*(((6.0*a2+6.0)*a2+3.0)*a2+1.0)*expterm*rsq;
+          if (ni == 0) {
+            force_lj = r12inv*lj1i[typej]-g8term;
+            if (eflag) evdwl = r12inv*lj3i[typej]-g6term;
+          } else {                                        // special case
+            double factor = special_lj[ni], t = r6inv*(1.0-factor);
+            force_lj = factor*r12inv*lj1i[typej]-g8term+t*lj2i[typej];
+            if (eflag) evdwl = factor*r12inv*lj3i[typej]-g6term+t*lj4i[typej];
           }
-          else {                                        // special case
-            double f = special_lj[ni], t = rn*(1.0-f);
-            force_lj = f*(rn *= rn)*lj1i[typej]-
-              g8*(((6.0*a2+6.0)*a2+3.0)*a2+1.0)*x2*rsq+t*lj2i[typej];
-            if (eflag) evdwl =
-                f*rn*lj3i[typej]-g6*((a2+1.0)*a2+0.5)*x2+t*lj4i[typej];
-          }
-        }
-        else {                                          // cut lj
-          double rn = r2inv*r2inv*r2inv;
-          if (ni < 0) {
-            force_lj = rn*(rn*lj1i[typej]-lj2i[typej]);
-            if (eflag) evdwl = rn*(rn*lj3i[typej]-lj4i[typej])-offseti[typej];
-          }
-          else {                                        // special case
-            double f = special_lj[ni];
-            force_lj = f*rn*(rn*lj1i[typej]-lj2i[typej]);
-            if (eflag) evdwl = f*(
-                rn*(rn*lj3i[typej]-lj4i[typej])-offseti[typej]);
+        } else {                                          // cut lj
+          double r6inv = r2inv*r2inv*r2inv;
+          if (ni == 0) {
+            force_lj = r6inv*(r6inv*lj1i[typej]-lj2i[typej]);
+            if (eflag) evdwl = r6inv*(r6inv*lj3i[typej]-lj4i[typej])-offseti[typej];
+          } else {                                        // special case
+            double factor = special_lj[ni];
+            force_lj = factor*r6inv*(r6inv*lj1i[typej]-lj2i[typej]);
+            if (eflag) evdwl = factor*(
+              r6inv*(r6inv*lj3i[typej]-lj4i[typej])-offseti[typej]);
           }
         }
         force_lj *= r2inv;
-      }
-      else force_lj = evdwl = 0.0;
+      } else force_lj = evdwl = 0.0;
 
       fpair = force_coul+force_lj;                      // force
+      fx = d[0]*fpair+force_d[0];
+      fy = d[1]*fpair+force_d[1];
+      fz = d[2]*fpair+force_d[2];
+      f[i][0] += fx;
+      f[i][1] += fy;
+      f[i][2] += fz;
+      tqi[0] += mui[1]*ti[2]-mui[2]*ti[1];              // torque
+      tqi[1] += mui[2]*ti[0]-mui[0]*ti[2];
+      tqi[2] += mui[0]*ti[1]-mui[1]*ti[0];
       if (newton_pair || j < nlocal) {
-        double *fj = f0+(j+(j<<1));
-        fi[0] += fx = d[0]*fpair+force_d[0]; fj[0] -= fx;
-        fi[1] += fy = d[1]*fpair+force_d[1]; fj[1] -= fy;
-        fi[2] += fz = d[2]*fpair+force_d[2]; fj[2] -= fz;
-        tqi[0] += mui[1]*ti[2]-mui[2]*ti[1];            // torque
-        tqi[1] += mui[2]*ti[0]-mui[0]*ti[2];
-        tqi[2] += mui[0]*ti[1]-mui[1]*ti[0];
-        double *tqj = tq0+(j+(j<<1));
+        f[j][0] -= fx;
+        f[j][1] -= fy;
+        f[j][2] -= fz;
+        double *tqj = tq[j];
         tqj[0] += muj[1]*tj[2]-muj[2]*tj[1];
         tqj[1] += muj[2]*tj[0]-muj[0]*tj[2];
         tqj[2] += muj[0]*tj[1]-muj[1]*tj[0];
       }
-      else {
-        fi[0] += fx = d[0]*fpair+force_d[0];            // force
-        fi[1] += fy = d[1]*fpair+force_d[1];
-        fi[2] += fz = d[2]*fpair+force_d[2];
-        tqi[0] += mui[1]*ti[2]-mui[2]*ti[1];            // torque
-        tqi[1] += mui[2]*ti[0]-mui[0]*ti[2];
-        tqi[2] += mui[0]*ti[1]-mui[1]*ti[0];
-      }
 
       if (evflag) ev_tally_xyz(i,j,nlocal,newton_pair,
-                           evdwl,ecoul,fx,fy,fz,d[0],d[1],d[2]);
+                               evdwl,ecoul,fx,fy,fz,d[0],d[1],d[2]);
     }
   }
 
   if (vflag_fdotr) virial_fdotr_compute();
 }
-
-/* ---------------------------------------------------------------------- */
-
-/*
-double PairLJLongDipoleLong::single(int i, int j, int itype, int jtype,
-                            double rsq, double factor_coul, double factor_lj,
-                            double &fforce)
-{
-  double r6inv, force_coul, force_lj;
-  double g2 = g_ewald*g_ewald, g6 = g2*g2*g2, g8 = g6*g2, *q = atom->q;
-
-  double eng = 0.0;
-  double r2inv = 1.0/rsq;
-
-  if ((ewald_order&(1<<3)) && (rsq < cut_coulsq)) {     // coulombic
-    double *mui = atom->mu[i], *muj = atom->mu[j];
-    double *xi = atom->x[i], *xj = atom->x[j];
-    double qi = q[i], qj = q[j];
-    double G0, G1, G2, B0, B1, B2, B3, mudi, mudj, muij;
-    vector d = {xi[0]-xj[0], xi[1]-xj[1], xi[2]-xj[2]};
-    {                                                   // series real space
-      double r = sqrt(rsq);
-      double x = g_ewald*r;
-      double f = exp(-x*x)*qqrd2e;
-
-      B0 = 1.0/(1.0+EWALD_P*x);                 // eqn 2.8
-      B0 *= ((((A5*B0+A4)*B0+A3)*B0+A2)*B0+A1)*f/r;
-      B1 = (B0 + C1 * f) * r2inv;
-      B2 = (3.0*B1 + C2 * f) * r2inv;
-      B3 = (5.0*B2 + C3 * f) * r2inv;
-
-      mudi = mui[0]*d[0]+mui[1]*d[1]+mui[2]*d[2];
-      mudj = muj[0]*d[0]+muj[1]*d[1]+muj[2]*d[2];
-      muij = mui[0]*muj[0]+mui[1]*muj[1]+mui[2]*muj[2];
-      G0 = qi*(qj = q[j]);                              // eqn 2.10
-      G1 = qi*mudj-qj*mudi+muij;
-      G2 = -mudi*mudj;
-      force_coul = G0*B1+G1*B2+G2*B3;
-
-      eng += G0*B0+G1*B1+G2*B2;
-      if (factor_coul < 1.0) {                          // adj part, eqn 2.13
-        force_coul -= (f = force->qqrd2e*(1.0-factor_coul)/r)*(
-            (3.0*G1+6.0*muij+15.0*G2*r2inv)*r2inv+G0);
-        eng -= f*((G1+3.0*G2*r2inv)*r2inv+G0);
-        B1 -= f*r2inv;
-      }
-      B0 = mudj*B2-qj*B1; B3 = qi*B1+mudi*B2;           // position independent
-      //force_d[0] = B0*mui[0]+B3*muj[0];               // force contributions
-      //force_d[1] = B0*mui[1]+B3*muj[1];
-      //force_d[2] = B0*mui[2]+B3*muj[2];
-    }                                                   // table real space
-  }
-  else force_coul = 0.0;
-
-  if (rsq < cut_ljsq[itype][jtype]) {                   // lennard-jones
-    r6inv = r2inv*r2inv*r2inv;
-    if (ewald_order&0x40) {                             // long-range
-      double x2 = g2*rsq, a2 = 1.0/x2, t = r6inv*(1.0-factor_lj);
-      x2 = a2*exp(-x2)*lj4[itype][jtype];
-      force_lj = factor_lj*(r6inv *= r6inv)*lj1[itype][jtype]-
-        g8*(((6.0*a2+6.0)*a2+3.0)*a2+a2)*x2*rsq+t*lj2[itype][jtype];
-      eng += factor_lj*r6inv*lj3[itype][jtype]-
-        g6*((a2+1.0)*a2+0.5)*x2+t*lj4[itype][jtype];
-    }
-    else {                                              // cut
-      force_lj = factor_lj*r6inv*(lj1[itype][jtype]*r6inv-lj2[itype][jtype]);
-      eng += factor_lj*(r6inv*(r6inv*lj3[itype][jtype]-
-            lj4[itype][jtype])-offset[itype][jtype]);
-    }
-  }
-  else force_lj = 0.0;
-
-  fforce = (force_coul+force_lj)*r2inv;
-  return eng;
-}
-*/
 

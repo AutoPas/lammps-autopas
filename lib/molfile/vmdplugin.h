@@ -11,9 +11,11 @@
  *
  *      $RCSfile: vmdplugin.h,v $
  *      $Author: johns $       $Locker:  $             $State: Exp $
- *      $Revision: 1.33 $       $Date: 2015/10/29 05:10:54 $
+ *      $Revision: 1.35 $       $Date: 2020/10/16 07:50:56 $
  *
  ***************************************************************************/
+
+// NOLINTBEGIN
 
 /** @file
  * This header must be included by every VMD plugin library.  It defines the
@@ -58,8 +60,8 @@
 /*@}*/
 
 
-/** "WIN32" is defined on both WIN32 and WIN64 platforms... */
-#if (defined(WIN32))
+/** Detect compilations targeting Windows x86 and x64 platforms */
+#if (defined(WIN32) || defined(WIN64) || defined(_MSC_VER))
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -144,7 +146,7 @@ typedef struct {
 /**
  * Use this macro to initialize the abiversion member of each plugin
  */
-#define vmdplugin_ABIVERSION  17
+#define vmdplugin_ABIVERSION  18
 
 /*@{*/
 /** Use this macro to indicate a plugin's thread-safety at registration time */
@@ -189,3 +191,5 @@ VMDPLUGIN_EXTERN int VMDPLUGIN_register_tcl(void *, void *tcl_interp,
 VMDPLUGIN_EXTERN int VMDPLUGIN_fini(void);
 
 #endif   /* VMD_PLUGIN_H */
+
+// NOLINTEND

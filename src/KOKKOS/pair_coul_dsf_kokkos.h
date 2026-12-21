@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,13 +12,14 @@
 ------------------------------------------------------------------------- */
 
 #ifdef PAIR_CLASS
-
-PairStyle(coul/dsf/kk,PairCoulDSFKokkos<LMPDeviceType>)
-PairStyle(coul/dsf/kk/device,PairCoulDSFKokkos<LMPDeviceType>)
-PairStyle(coul/dsf/kk/host,PairCoulDSFKokkos<LMPHostType>)
-
+// clang-format off
+PairStyle(coul/dsf/kk,PairCoulDSFKokkos<LMPDeviceType>);
+PairStyle(coul/dsf/kk/device,PairCoulDSFKokkos<LMPDeviceType>);
+PairStyle(coul/dsf/kk/host,PairCoulDSFKokkos<LMPHostType>);
+// clang-format on
 #else
 
+// clang-format off
 #ifndef LMP_PAIR_COUL_DSF_KOKKOS_H
 #define LMP_PAIR_COUL_DSF_KOKKOS_H
 
@@ -40,45 +41,49 @@ class PairCoulDSFKokkos : public PairCoulDSF {
   typedef ArrayTypes<DeviceType> AT;
   typedef EV_FLOAT value_type;
   PairCoulDSFKokkos(class LAMMPS *);
-  ~PairCoulDSFKokkos();
+  ~PairCoulDSFKokkos() override;
 
-  void compute(int, int);
-  void init_style();
+  void compute(int, int) override;
+  void init_style() override;
 
   template<int NEIGHFLAG, int NEWTON_PAIR, int EVFLAG>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void operator()(TagPairCoulDSFKernelA<NEIGHFLAG,NEWTON_PAIR,EVFLAG>, const int&, EV_FLOAT&) const;
 
   template<int NEIGHFLAG, int NEWTON_PAIR, int EVFLAG>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void operator()(TagPairCoulDSFKernelA<NEIGHFLAG,NEWTON_PAIR,EVFLAG>, const int&) const;
 
   template<int NEIGHFLAG, int NEWTON_PAIR>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void ev_tally(EV_FLOAT &ev, const int &i, const int &j,
-      const F_FLOAT &epair, const F_FLOAT &fpair, const F_FLOAT &delx,
-                  const F_FLOAT &dely, const F_FLOAT &delz) const;
+      const KK_FLOAT &epair, const KK_FLOAT &fpair, const KK_FLOAT &delx,
+                  const KK_FLOAT &dely, const KK_FLOAT &delz) const;
 
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   int sbmask(const int& j) const;
 
-  typename AT::t_x_array_randomread x;
-  typename AT::t_f_array f;
-  typename AT::t_float_1d_randomread q;
+  typename AT::t_kkfloat_1d_3_lr_randomread x;
+  typename AT::t_kkacc_1d_3 f;
+  typename AT::t_kkfloat_1d_randomread q;
 
  protected:
 
-  DAT::tdual_efloat_1d k_eatom;
-  DAT::tdual_virial_array k_vatom;
-  typename AT::t_efloat_1d d_eatom;
-  typename AT::t_virial_array d_vatom;
+  DAT::ttransform_kkacc_1d k_eatom;
+  DAT::ttransform_kkacc_1d_6 k_vatom;
+  typename AT::t_kkacc_1d d_eatom;
+  typename AT::t_kkacc_1d_6 d_vatom;
 
 
   int neighflag,newton_pair;
   int nlocal,nall,eflag,vflag;
 
-  double special_coul[4];
-  double qqrd2e;
+  KK_FLOAT special_coul[4];
+  KK_FLOAT qqrd2e;
 
   typename AT::t_neighbors_2d d_neighbors;
   typename AT::t_int_1d_randomread d_ilist;
@@ -94,10 +99,3 @@ class PairCoulDSFKokkos : public PairCoulDSF {
 #endif
 #endif
 
-/* ERROR/WARNING messages:
-
-E: Cannot use chosen neighbor list style with coul/dsf/kk
-
-That style is not supported by Kokkos.
-
-*/

@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,19 +17,20 @@
 ------------------------------------------------------------------------- */
 
 #include "bond_zero.h"
-#include <mpi.h>
-#include <cstring>
+
 #include "atom.h"
-#include "force.h"
 #include "comm.h"
-#include "memory.h"
 #include "error.h"
+#include "memory.h"
+
+#include <cstring>
 
 using namespace LAMMPS_NS;
 
 /* ---------------------------------------------------------------------- */
 
-BondZero::BondZero(LAMMPS *lmp) : Bond(lmp), coeffflag(1) {}
+BondZero::BondZero(LAMMPS *lmp) : Bond(lmp), r0(nullptr), coeffflag(1)
+{}
 
 /* ---------------------------------------------------------------------- */
 
@@ -79,16 +81,16 @@ void BondZero::allocate()
 void BondZero::coeff(int narg, char **arg)
 {
   if ((narg < 1) || (coeffflag && narg > 2))
-    error->all(FLERR,"Incorrect args for bond coefficients");
+    error->all(FLERR,"Incorrect args for bond coefficients" + utils::errorurl(21));
 
   if (!allocated) allocate();
 
   int ilo,ihi;
-  force->bounds(FLERR,arg[0],atom->nbondtypes,ilo,ihi);
+  utils::bounds(FLERR,arg[0],1,atom->nbondtypes,ilo,ihi,error);
 
   double r0_one = 0.0;
   if (coeffflag && (narg == 2))
-    r0_one = force->numeric(FLERR,arg[1]);
+    r0_one = utils::numeric(FLERR,arg[1],false,lmp);
 
   int count = 0;
   for (int i = ilo; i <= ihi; i++) {
@@ -97,7 +99,7 @@ void BondZero::coeff(int narg, char **arg)
     count++;
   }
 
-  if (count == 0) error->all(FLERR,"Incorrect args for bond coefficients");
+  if (count == 0) error->all(FLERR,"Incorrect args for bond coefficients" + utils::errorurl(21));
 }
 
 /* ----------------------------------------------------------------------
@@ -126,7 +128,7 @@ void BondZero::read_restart(FILE *fp)
   allocate();
 
   if (comm->me == 0) {
-    fread(&r0[1],sizeof(double),atom->nbondtypes,fp);
+    utils::sfread(FLERR,&r0[1],sizeof(double),atom->nbondtypes,fp,nullptr,error);
   }
   MPI_Bcast(&r0[1],atom->nbondtypes,MPI_DOUBLE,0,world);
 
@@ -143,12 +145,19 @@ void BondZero::write_data(FILE *fp)
     fprintf(fp,"%d %g\n",i,r0[i]);
 }
 
-
-
 /* ---------------------------------------------------------------------- */
 
 double BondZero::single(int /*type*/, double /*rsq*/, int /*i*/, int /*j*/,
                         double & /*fforce*/)
 {
   return 0.0;
+}
+
+/* ---------------------------------------------------------------------- */
+
+void *BondZero::extract(const char *str, int &dim)
+{
+  dim = 1;
+  if (strcmp(str,"r0")==0) return (void*) r0;
+  return nullptr;
 }

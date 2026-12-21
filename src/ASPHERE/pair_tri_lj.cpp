@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,27 +13,31 @@
 ------------------------------------------------------------------------- */
 
 #include "pair_tri_lj.h"
-#include <cmath>
-#include "math_extra.h"
+
 #include "atom.h"
 #include "atom_vec_tri.h"
-#include "force.h"
-#include "neighbor.h"
-#include "neigh_list.h"
-#include "memory.h"
 #include "error.h"
+#include "force.h"
+#include "math_extra.h"
+#include "memory.h"
+#include "neigh_list.h"
+#include "neighbor.h"
+
+#include <cmath>
 
 using namespace LAMMPS_NS;
 
-#define DELTA 20
+static constexpr int DELTA = 20;
 
 /* ---------------------------------------------------------------------- */
 
-PairTriLJ::PairTriLJ(LAMMPS *lmp) : Pair(lmp)
+PairTriLJ::PairTriLJ(LAMMPS *lmp) :
+    Pair(lmp), cut(nullptr), epsilon(nullptr), sigma(nullptr), lj1(nullptr), lj2(nullptr),
+    lj3(nullptr), lj4(nullptr), avec(nullptr)
 {
   dmax = nmax = 0;
-  discrete = NULL;
-  dnum = dfirst = NULL;
+  discrete = nullptr;
+  dnum = dfirst = nullptr;
 
   single_enable = 0;
   restartinfo = 0;
@@ -73,7 +78,6 @@ void PairTriLJ::compute(int eflag, int vflag)
   double dc1[3],dc2[3],dc3[3];
   int *ilist,*jlist,*numneigh,**firstneigh;
 
-  evdwl = 0.0;
   ev_init(eflag,vflag);
 
   AtomVecTri::Bonus *bonus = avec->bonus;
@@ -272,7 +276,7 @@ void PairTriLJ::compute(int eflag, int vflag)
           ti[0] = dyi*fi[2] - dzi*fi[1];
           ti[1] = dzi*fi[0] - dxi*fi[2];
           ti[2] = dxi*fi[1] - dyi*fi[0];
-          torque[i][2] += ti[0];
+          torque[i][0] += ti[0];
           torque[i][1] += ti[1];
           torque[i][2] += ti[2];
 
@@ -374,8 +378,18 @@ void PairTriLJ::compute(int eflag, int vflag)
         }
       }
 
-      if (evflag) ev_tally(i,j,nlocal,newton_pair,
-                           evdwl,0.0,fpair,delx,dely,delz);
+      // for interactions involving a discretized triangle, fpair/delx/
+      // dely/delz hold values of the last sub-particle pair inside the
+      // sub cutoff (or stale data if there was none); the sub-particle
+      // forces were applied at the atom centers and the virial is
+      // obtained via fdotr, so only tally the accumulated energy
+
+      if ((tri[i] >= 0) || (tri[j] >= 0)) {
+        fpair = 0.0;
+        delx = dely = delz = 0.0;
+      }
+
+      if (evflag) ev_tally(i,j,nlocal,newton_pair,evdwl,0.0,fpair,delx,dely,delz);
     }
   }
 
@@ -415,7 +429,7 @@ void PairTriLJ::settings(int narg, char **arg)
 {
   if (narg != 1) error->all(FLERR,"Illegal pair_style command");
 
-  cut_global = force->numeric(FLERR,arg[0]);
+  cut_global = utils::numeric(FLERR,arg[0],false,lmp);
 
   // reset cutoffs that have been explicitly set
 
@@ -434,18 +448,18 @@ void PairTriLJ::settings(int narg, char **arg)
 void PairTriLJ::coeff(int narg, char **arg)
 {
   if (narg < 4 || narg > 5)
-    error->all(FLERR,"Incorrect args for pair coefficients");
+    error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
   if (!allocated) allocate();
 
   int ilo,ihi,jlo,jhi;
-  force->bounds(FLERR,arg[0],atom->ntypes,ilo,ihi);
-  force->bounds(FLERR,arg[1],atom->ntypes,jlo,jhi);
+  utils::bounds(FLERR,arg[0],1,atom->ntypes,ilo,ihi,error);
+  utils::bounds(FLERR,arg[1],1,atom->ntypes,jlo,jhi,error);
 
-  double epsilon_one = force->numeric(FLERR,arg[2]);
-  double sigma_one = force->numeric(FLERR,arg[3]);
+  double epsilon_one = utils::numeric(FLERR,arg[2],false,lmp);
+  double sigma_one = utils::numeric(FLERR,arg[3],false,lmp);
 
   double cut_one = cut_global;
-  if (narg == 5) cut_one = force->numeric(FLERR,arg[4]);
+  if (narg == 5) cut_one = utils::numeric(FLERR,arg[4],false,lmp);
 
   int count = 0;
   for (int i = ilo; i <= ihi; i++) {
@@ -458,7 +472,7 @@ void PairTriLJ::coeff(int narg, char **arg)
     }
   }
 
-  if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients");
+  if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
 }
 
 /* ----------------------------------------------------------------------
@@ -467,10 +481,10 @@ void PairTriLJ::coeff(int narg, char **arg)
 
 void PairTriLJ::init_style()
 {
-  avec = (AtomVecTri *) atom->style_match("tri");
+  avec = dynamic_cast<AtomVecTri *>(atom->style_match("tri"));
   if (!avec) error->all(FLERR,"Pair tri/lj requires atom style tri");
 
-  neighbor->request(this,instance_me);
+  neighbor->add_request(this,NeighConst::REQ_DEFAULT);
 }
 
 /* ----------------------------------------------------------------------

@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,33 +13,48 @@
 ------------------------------------------------------------------------- */
 
 #include "compute_pressure.h"
-#include <mpi.h>
-#include <cstring>
+
+#include "angle.h"
 #include "atom.h"
-#include "update.h"
+#include "atom_masks.h"
+#include "bond.h"
+#include "dihedral.h"
 #include "domain.h"
-#include "modify.h"
+#include "error.h"
 #include "fix.h"
 #include "force.h"
-#include "pair.h"
-#include "pair_hybrid.h"
-#include "bond.h"
-#include "angle.h"
-#include "dihedral.h"
 #include "improper.h"
 #include "kspace.h"
-#include "error.h"
+#include "modify.h"
+#include "pair.h"
+#include "pair_hybrid.h"
+#include "update.h"
 
+#include <cctype>
+#include <cstring>
 using namespace LAMMPS_NS;
+
+/* ----------------------------------------------------------------------
+   look up pair style with first suffix, second suffix, and without suffix
+------------------------------------------------------------------------- */
+
+static Pair *find_pair_style(LAMMPS *lmp, const std::string &name, int nsub)
+{
+  Pair *pair = nullptr;
+  if (lmp->suffix) pair = lmp->force->pair_match(name + "/" + lmp->suffix, 1, nsub);
+  if (!pair && lmp->suffix2) pair = lmp->force->pair_match(name + "/" + lmp->suffix2, 1, nsub);
+  if (!pair) pair = lmp->force->pair_match(name, 1, nsub);
+  return pair;
+}
 
 /* ---------------------------------------------------------------------- */
 
 ComputePressure::ComputePressure(LAMMPS *lmp, int narg, char **arg) :
-  Compute(lmp, narg, arg),
-  vptr(NULL), id_temp(NULL)
+    Compute(lmp, narg, arg), vptr(nullptr), kspace_virial(nullptr), temperature(nullptr),
+    id_temp(nullptr), pstyle(nullptr)
 {
-  if (narg < 4) error->all(FLERR,"Illegal compute pressure command");
-  if (igroup) error->all(FLERR,"Compute pressure must use group all");
+  if (narg < 4) utils::missing_cmd_args(FLERR,"compute pressure", error);
+  if (igroup) error->all(FLERR, 1, "Compute pressure must use group all");
 
   scalar_flag = vector_flag = 1;
   size_vector = 6;
@@ -48,20 +64,20 @@ ComputePressure::ComputePressure(LAMMPS *lmp, int narg, char **arg) :
   timeflag = 1;
 
   // store temperature ID used by pressure computation
-  // insure it is valid for temperature computation
+  // ensure it is valid for temperature computation
 
-  if (strcmp(arg[3],"NULL") == 0) id_temp = NULL;
-  else {
-    int n = strlen(arg[3]) + 1;
-    id_temp = new char[n];
-    strcpy(id_temp,arg[3]);
-
-    int icompute = modify->find_compute(id_temp);
-    if (icompute < 0)
-      error->all(FLERR,"Could not find compute pressure temperature ID");
-    if (modify->compute[icompute]->tempflag == 0)
-      error->all(FLERR,"Compute pressure temperature ID does not "
-                 "compute temperature");
+  if (strcmp(arg[3],"NULL") == 0) {
+    id_temp = nullptr;
+  } else {
+    // look the compute up first: an error raised here leaves the constructor,
+    // and the destructor that would release the copy is never called
+    auto *icompute = modify->get_compute_by_id(arg[3]);
+    if (!icompute)
+      error->all(FLERR, 3, "Could not find compute pressure temperature ID {}", arg[3]);
+    if (!icompute->tempflag)
+      error->all(FLERR, 3, "Compute pressure temperature ID {} does not compute temperature",
+                 arg[3]);
+    id_temp = utils::strdup(arg[3]);
   }
 
   // process optional args
@@ -81,33 +97,26 @@ ComputePressure::ComputePressure(LAMMPS *lmp, int narg, char **arg) :
     while (iarg < narg) {
       if (strcmp(arg[iarg],"ke") == 0) keflag = 1;
       else if (strcmp(arg[iarg],"pair/hybrid") == 0) {
-        int n = strlen(arg[++iarg]) + 1;
-        if (lmp->suffix) n += strlen(lmp->suffix) + 1;
-        pstyle = new char[n];
-        strcpy(pstyle,arg[iarg++]);
+        delete[] pstyle;
+        pstyle = utils::strdup(arg[++iarg]);
 
         nsub = 0;
 
         if (narg > iarg) {
           if (isdigit(arg[iarg][0])) {
-            nsub = force->inumeric(FLERR,arg[iarg]);
+            nsub = utils::inumeric(FLERR,arg[iarg],false,lmp);
             ++iarg;
             if (nsub <= 0)
-              error->all(FLERR,"Illegal compute pressure command");
+              error->all(FLERR, iarg, "Illegal compute pressure hybrid sub-style index {}", nsub);
           }
         }
 
-        // check if pair style with and without suffix exists
+        // check if pair style with or without suffix exists
 
-        pairhybrid = (Pair *) force->pair_match(pstyle,1,nsub);
-        if (!pairhybrid && lmp->suffix) {
-          strcat(pstyle,"/");
-          strcat(pstyle,lmp->suffix);
-          pairhybrid = (Pair *) force->pair_match(pstyle,1,nsub);
-        }
-
+        pairhybrid = find_pair_style(lmp, pstyle, nsub);
         if (!pairhybrid)
-          error->all(FLERR,"Unrecognized pair style in compute pressure command");
+          error->all(FLERR, iarg - (nsub ? 1 : 0),
+                     "Unrecognized pair style {} in compute pressure command", pstyle);
 
         pairhybridflag = 1;
       }
@@ -122,29 +131,35 @@ ComputePressure::ComputePressure(LAMMPS *lmp, int narg, char **arg) :
         pairflag = 1;
         bondflag = angleflag = dihedralflag = improperflag = 1;
         kspaceflag = fixflag = 1;
-      } else error->all(FLERR,"Illegal compute pressure command");
+      } else error->all(FLERR, iarg, "Unknown compute pressure keyword {}", arg[iarg]);
       iarg++;
     }
   }
 
   // error check
 
-  if (keflag && id_temp == NULL)
-    error->all(FLERR,"Compute pressure requires temperature ID "
-               "to include kinetic energy");
+  if (keflag && id_temp == nullptr)
+    error->all(FLERR, Error::NOLASTLINE,
+               "Compute pressure requires temperature ID to include kinetic energy");
 
   vector = new double[size_vector];
   nvirial = 0;
-  vptr = NULL;
+  vptr = nullptr;
+
+  // KOKKOS
+
+  datamask_read = EMPTY_MASK;
+  datamask_modify = EMPTY_MASK;
 }
 
 /* ---------------------------------------------------------------------- */
 
 ComputePressure::~ComputePressure()
 {
-  delete [] id_temp;
-  delete [] vector;
-  delete [] vptr;
+  delete[] id_temp;
+  delete[] vector;
+  delete[] vptr;
+  delete[] pstyle;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -159,24 +174,19 @@ void ComputePressure::init()
   // fixes could have changed or compute_modify could have changed it
 
   if (keflag) {
-    int icompute = modify->find_compute(id_temp);
-    if (icompute < 0)
-      error->all(FLERR,"Could not find compute pressure temperature ID");
-    temperature = modify->compute[icompute];
+    temperature = modify->get_compute_by_id(id_temp);
+    if (!temperature)
+      error->all(FLERR, Error::NOLASTLINE,
+                 "Could not find compute pressure temperature ID {}", id_temp);
   }
 
-  // recheck if pair style with and without suffix exists
+  // recheck if pair style with or without suffix exists
 
   if (pairhybridflag) {
-    pairhybrid = (Pair *) force->pair_match(pstyle,1,nsub);
-    if (!pairhybrid && lmp->suffix) {
-      strcat(pstyle,"/");
-      strcat(pstyle,lmp->suffix);
-      pairhybrid = (Pair *) force->pair_match(pstyle,1,nsub);
-    }
-
+    pairhybrid = find_pair_style(lmp, pstyle, nsub);
     if (!pairhybrid)
-      error->all(FLERR,"Unrecognized pair style in compute pressure command");
+      error->all(FLERR, Error::NOLASTLINE,
+                 "Unrecognized pair style {} in compute pressure command", pstyle);
   }
 
   // detect contributions to virial
@@ -184,24 +194,27 @@ void ComputePressure::init()
 
   delete [] vptr;
   nvirial = 0;
-  vptr = NULL;
+  vptr = nullptr;
 
   if (pairhybridflag && force->pair) nvirial++;
   if (pairflag && force->pair) nvirial++;
-  if (bondflag && atom->molecular && force->bond) nvirial++;
-  if (angleflag && atom->molecular && force->angle) nvirial++;
-  if (dihedralflag && atom->molecular && force->dihedral) nvirial++;
-  if (improperflag && atom->molecular && force->improper) nvirial++;
+  if (atom->molecular != Atom::ATOMIC) {
+    if (bondflag && force->bond) nvirial++;
+    if (angleflag && force->angle) nvirial++;
+    if (dihedralflag && force->dihedral) nvirial++;
+    if (improperflag && force->improper) nvirial++;
+  }
   if (fixflag)
-    for (int i = 0; i < modify->nfix; i++)
-      if (modify->fix[i]->thermo_virial) nvirial++;
+    for (const auto &ifix : modify->get_fix_list())
+      if (ifix->thermo_virial) nvirial++;
 
   if (nvirial) {
     vptr = new double*[nvirial];
     nvirial = 0;
     if (pairhybridflag && force->pair) {
-      PairHybrid *ph = (PairHybrid *) force->pair;
-      ph->no_virial_fdotr_compute = 1;
+      // with a non-hybrid pair style, the matched style is the pair style itself
+      auto *ph = dynamic_cast<PairHybrid *>(force->pair);
+      if (ph) ph->no_virial_fdotr_compute = 1;
       vptr[nvirial++] = pairhybrid->virial;
     }
     if (pairflag && force->pair) vptr[nvirial++] = force->pair->virial;
@@ -212,15 +225,15 @@ void ComputePressure::init()
     if (improperflag && force->improper)
       vptr[nvirial++] = force->improper->virial;
     if (fixflag)
-      for (int i = 0; i < modify->nfix; i++)
-        if (modify->fix[i]->thermo_virial)
-          vptr[nvirial++] = modify->fix[i]->virial;
+    for (const auto &ifix : modify->get_fix_list())
+      if (ifix->virial_global_flag && ifix->thermo_virial)
+          vptr[nvirial++] = ifix->virial;
   }
 
   // flag Kspace contribution separately, since not summed across procs
 
   if (kspaceflag && force->kspace) kspace_virial = force->kspace->virial;
-  else kspace_virial = NULL;
+  else kspace_virial = nullptr;
 }
 
 /* ----------------------------------------------------------------------
@@ -231,22 +244,21 @@ double ComputePressure::compute_scalar()
 {
   invoked_scalar = update->ntimestep;
   if (update->vflag_global != invoked_scalar)
-    error->all(FLERR,"Virial was not tallied on needed timestep");
+    error->all(FLERR, Error::NOLASTLINE, "Virial was not tallied on needed timestep"
+               + utils::errorurl(22));
 
   // invoke temperature if it hasn't been already
 
-  double t;
   if (keflag) {
     if (temperature->invoked_scalar != update->ntimestep)
-      t = temperature->compute_scalar();
-    else t = temperature->scalar;
+      temperature->compute_scalar();
   }
 
   if (dimension == 3) {
     inv_volume = 1.0 / (domain->xprd * domain->yprd * domain->zprd);
     virial_compute(3,3);
     if (keflag)
-      scalar = (temperature->dof * boltz * t +
+      scalar = (temperature->dof * boltz * temperature->scalar +
                 virial[0] + virial[1] + virial[2]) / 3.0 * inv_volume * nktv2p;
     else
       scalar = (virial[0] + virial[1] + virial[2]) / 3.0 * inv_volume * nktv2p;
@@ -254,7 +266,7 @@ double ComputePressure::compute_scalar()
     inv_volume = 1.0 / (domain->xprd * domain->yprd);
     virial_compute(2,2);
     if (keflag)
-      scalar = (temperature->dof * boltz * t +
+      scalar = (temperature->dof * boltz * temperature->scalar +
                 virial[0] + virial[1]) / 2.0 * inv_volume * nktv2p;
     else
       scalar = (virial[0] + virial[1]) / 2.0 * inv_volume * nktv2p;
@@ -272,10 +284,11 @@ void ComputePressure::compute_vector()
 {
   invoked_vector = update->ntimestep;
   if (update->vflag_global != invoked_vector)
-    error->all(FLERR,"Virial was not tallied on needed timestep");
+    error->all(FLERR, Error::NOLASTLINE,
+               "Virial was not tallied on needed timestep" + utils::errorurl(22));
 
   if (force->kspace && kspace_virial && force->kspace->scalar_pressure_flag)
-    error->all(FLERR,"Must use 'kspace_modify pressure/scalar no' for "
+    error->all(FLERR, Error::NOLASTLINE, "Must use 'kspace_modify pressure/scalar no' for "
                "tensor components with kspace_style msm");
 
   // invoke temperature if it hasn't been already
@@ -348,8 +361,6 @@ void ComputePressure::virial_compute(int n, int ndiag)
 
 void ComputePressure::reset_extra_compute_fix(const char *id_new)
 {
-  delete [] id_temp;
-  int n = strlen(id_new) + 1;
-  id_temp = new char[n];
-  strcpy(id_temp,id_new);
+  delete[] id_temp;
+  id_temp = utils::strdup(id_new);
 }

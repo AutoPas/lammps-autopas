@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,9 +12,9 @@
 ------------------------------------------------------------------------- */
 
 #ifdef COMPUTE_CLASS
-
-ComputeStyle(property/atom,ComputePropertyAtom)
-
+// clang-format off
+ComputeStyle(property/atom,ComputePropertyAtom);
+// clang-format on
 #else
 
 #ifndef LMP_COMPUTE_PROPERTY_ATOM_H
@@ -27,23 +27,38 @@ namespace LAMMPS_NS {
 class ComputePropertyAtom : public Compute {
  public:
   ComputePropertyAtom(class LAMMPS *, int, char **);
-  ~ComputePropertyAtom();
-  void init();
-  void compute_peratom();
-  double memory_usage();
+  ~ComputePropertyAtom() override;
+  void init() override;
+  void compute_peratom() override;
+  double memory_usage() override;
 
  private:
   int nvalues;
   int nmax;
-  int *index;
   double *buf;
+
+  struct value_t {
+    int index, colindex;
+    void (ComputePropertyAtom::*pack_choice)(int);    // ptr to pack function
+  };
+  std::vector<value_t> values;
+
   class AtomVecEllipsoid *avec_ellipsoid;
   class AtomVecLine *avec_line;
   class AtomVecTri *avec_tri;
   class AtomVecBody *avec_body;
 
-  typedef void (ComputePropertyAtom::*FnPtrPack)(int);
-  FnPtrPack *pack_choice;              // ptrs to pack functions
+  // per-atom history accessed from fix store/state
+
+  char *fixID;
+  class Fix *fixhistory;
+
+  int historyflag;
+  int nattribute_history, nevery_history, nrepeat_history, nfreq_history;
+  int *count_history_ptr,*most_recent_index_ptr;
+  double ***history;
+
+  void setup_history();    // (re)resolve fix store/state and cache its extract() pointers
 
   void pack_id(int);
   void pack_molecule(int);
@@ -81,10 +96,6 @@ class ComputePropertyAtom : public Compute {
   void pack_muy(int);
   void pack_muz(int);
   void pack_mu(int);
-  void pack_radius(int);
-  void pack_diameter(int);
-
-  // pack magnetic variables
 
   void pack_spx(int);
   void pack_spy(int);
@@ -94,28 +105,40 @@ class ComputePropertyAtom : public Compute {
   void pack_fmy(int);
   void pack_fmz(int);
 
+  void pack_radius(int);
+  void pack_diameter(int);
   void pack_omegax(int);
   void pack_omegay(int);
   void pack_omegaz(int);
+  void pack_temperature(int);
+  void pack_heatflow(int);
   void pack_angmomx(int);
   void pack_angmomy(int);
   void pack_angmomz(int);
+
   void pack_shapex(int);
   void pack_shapey(int);
   void pack_shapez(int);
+  void pack_block1(int);
+  void pack_block2(int);
   void pack_quatw(int);
   void pack_quati(int);
   void pack_quatj(int);
   void pack_quatk(int);
+  void pack_inertiax(int);
+  void pack_inertiay(int);
+  void pack_inertiaz(int);
   void pack_tqx(int);
   void pack_tqy(int);
   void pack_tqz(int);
+
   void pack_end1x(int);
   void pack_end1y(int);
   void pack_end1z(int);
   void pack_end2x(int);
   void pack_end2y(int);
   void pack_end2z(int);
+
   void pack_corner1x(int);
   void pack_corner1y(int);
   void pack_corner1z(int);
@@ -130,39 +153,15 @@ class ComputePropertyAtom : public Compute {
 
   void pack_iname(int);
   void pack_dname(int);
+  void pack_i2name(int);
+  void pack_d2name(int);
 
-  void pack_property_atom(int);
+  void pack_history(int);
+
+  void pack_atom_style(int);
 };
 
-}
+}    // namespace LAMMPS_NS
 
 #endif
 #endif
-
-/* ERROR/WARNING messages:
-
-E: Illegal ... command
-
-Self-explanatory.  Check the input script syntax and compare to the
-documentation for the command.  You can use -echo screen as a
-command-line option when running LAMMPS to see the offending line.
-
-E: Compute property/atom for atom property that isn't allocated
-
-Self-explanatory.
-
-E: Compute property/atom integer vector does not exist
-
-The command is accessing a vector added by the fix property/atom
-command, that does not exist.
-
-E: Compute property/atom floating point vector does not exist
-
-The command is accessing a vector added by the fix property/atom
-command, that does not exist.
-
-E: Invalid keyword in compute property/atom command
-
-Self-explanatory.
-
-*/

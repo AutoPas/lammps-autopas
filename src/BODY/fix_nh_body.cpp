@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -27,8 +28,7 @@ using namespace FixConst;
 
 /* ---------------------------------------------------------------------- */
 
-FixNHBody::FixNHBody(LAMMPS *lmp, int narg, char **arg) :
-  FixNH(lmp, narg, arg)
+FixNHBody::FixNHBody(LAMMPS *lmp, int narg, char **arg) : FixNH(lmp, narg, arg), avec(nullptr)
 {
 }
 
@@ -36,10 +36,9 @@ FixNHBody::FixNHBody(LAMMPS *lmp, int narg, char **arg) :
 
 void FixNHBody::init()
 {
-  avec = (AtomVecBody *) atom->style_match("body");
+  avec = dynamic_cast<AtomVecBody *>(atom->style_match("body"));
   if (!avec)
-    error->all(FLERR,
-               "Compute nvt/nph/npt body requires atom style body");
+    error->all(FLERR, "Compute nvt/nph/npt body requires atom style body");
 
   // check that all particles are finite-size
   // no point particles allowed, spherical is OK

@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,9 +12,9 @@
 ------------------------------------------------------------------------- */
 
 #ifdef ATOM_CLASS
-
-AtomStyle(ellipsoid,AtomVecEllipsoid)
-
+// clang-format off
+AtomStyle(ellipsoid,AtomVecEllipsoid);
+// clang-format on
 #else
 
 #ifndef LMP_ATOM_VEC_ELLIPSOID_H
@@ -24,8 +24,13 @@ AtomStyle(ellipsoid,AtomVecEllipsoid)
 
 namespace LAMMPS_NS {
 
-class AtomVecEllipsoid : public AtomVec {
+class AtomVecEllipsoid : virtual public AtomVec {
  public:
+  enum BlockType {
+    ELLIPSOID = 0, // n1 = n2 = 2
+    N1_EQUAL_N2 = 1, // n1 = n2 > 2
+    GENERAL = 2, // n1 != n2, n1 > 2, n2 > 2
+  };
   struct Bonus {
     double shape[3];
     double quat[4];
@@ -33,99 +38,82 @@ class AtomVecEllipsoid : public AtomVec {
   };
   struct Bonus *bonus;
 
+  struct BonusSuper : public Bonus {
+    double block[2];
+    double inertia[3];
+    BlockType type;
+  };
+  struct BonusSuper *bonus_super;
+
   AtomVecEllipsoid(class LAMMPS *);
-  ~AtomVecEllipsoid();
-  void grow(int);
-  void grow_reset();
-  void copy(int, int, int);
-  int pack_comm(int, int *, double *, int, int *);
-  int pack_comm_vel(int, int *, double *, int, int *);
-  int pack_comm_hybrid(int, int *, double *);
-  void unpack_comm(int, int, double *);
-  void unpack_comm_vel(int, int, double *);
-  int unpack_comm_hybrid(int, int, double *);
-  int pack_reverse(int, int, double *);
-  int pack_reverse_hybrid(int, int, double *);
-  void unpack_reverse(int, int *, double *);
-  int unpack_reverse_hybrid(int, int *, double *);
-  int pack_border(int, int *, double *, int, int *);
-  int pack_border_vel(int, int *, double *, int, int *);
-  int pack_border_hybrid(int, int *, double *);
-  void unpack_border(int, int, double *);
-  void unpack_border_vel(int, int, double *);
-  int unpack_border_hybrid(int, int, double *);
-  int pack_exchange(int, double *);
-  int unpack_exchange(double *);
-  int size_restart();
-  int pack_restart(int, double *);
-  int unpack_restart(double *);
-  void create_atom(int, double *);
-  void data_atom(double *, imageint, char **);
-  int data_atom_hybrid(int, char **);
-  void data_vel(int, char **);
-  int data_vel_hybrid(int, char **);
-  void pack_data(double **);
-  int pack_data_hybrid(int, double *);
-  void write_data(FILE *, int, double **);
-  int write_data_hybrid(FILE *, double *);
-  void pack_vel(double **);
-  int pack_vel_hybrid(int, double *);
-  void write_vel(FILE *, int, double **);
-  int write_vel_hybrid(FILE *, double *);
-  bigint memory_usage();
+  ~AtomVecEllipsoid() override;
 
-  // manipulate Bonus data structure for extra atom info
+  void grow_pointers() override;
+  void copy_bonus(int, int, int) override;
+  void clear_bonus() override;
+  int pack_comm_bonus(int, int *, double *) override;
+  void unpack_comm_bonus(int, int, double *) override;
+  int pack_border_bonus(int, int *, double *) override;
+  int unpack_border_bonus(int, int, double *) override;
+  int pack_exchange_bonus(int, double *) override;
+  int unpack_exchange_bonus(int, double *) override;
+  int size_restart_bonus() override;
+  int pack_restart_bonus(int, double *) override;
+  int unpack_restart_bonus(int, double *) override;
+  void data_atom_bonus(int, const std::vector<std::string> &) override;
+  double memory_usage_bonus() override;
+  void process_args(int, char **) override;
 
-  void clear_bonus();
-  void data_atom_bonus(int, char **);
+  void create_atom_post(int) override;
+  void data_atom_post(int) override;
+  void pack_data_pre(int) override;
+  void pack_data_post(int) override;
+
+  int pack_data_bonus(double *, int) override;
+  void write_data_bonus(FILE *, int, double *, int) override;
+
+  void read_data_general_to_restricted(int, int) override;
+  void write_data_restricted_to_general() override;
+  void write_data_restore_restricted() override;
 
   // unique to AtomVecEllipsoid
 
   void set_shape(int, double, double, double);
+  void set_block(int, double, double);
 
   int nlocal_bonus;
 
- private:
-  tagint *tag;
-  int *type,*mask;
-  imageint *image;
-  double **x,**v,**f;
-  double *rmass;
-  double **angmom,**torque;
+ protected:
   int *ellipsoid;
+  double *radius, *rmass;
+  double **angmom;
+  double **quat_hold;
 
-  int nghost_bonus,nmax_bonus;
+  int nghost_bonus, nmax_bonus;
+  int ellipsoid_flag;
+  double rmass_one;
 
-  void grow_bonus();
-  void copy_bonus(int, int);
+  virtual void grow_bonus();
+  void copy_bonus_all(int, int);
+
+  static BlockType determine_type(double *);
+  static double radius_ellipsoid(double *, double *, BlockType);
+  static void inertia_ellipsoid_principal(double *, double, double *,
+                                   double *block, BlockType);
+
+  template <bool is_super>
+  int pack_comm_bonus_templated(int, int *, double *);
+
+  template <bool is_super>
+  void unpack_comm_bonus_templated(int, int, double *);
+
+  template <bool is_super>
+  int pack_border_bonus_templated(int, int *, double *);
+
+  template <bool is_super>
+  int unpack_border_bonus_templated(int, int, double *);
 };
-
-}
+}    // namespace LAMMPS_NS
 
 #endif
 #endif
-
-/* ERROR/WARNING messages:
-
-E: Per-processor system is too big
-
-The number of owned atoms plus ghost atoms on a single
-processor must fit in 32-bit integer.
-
-E: Invalid atom type in Atoms section of data file
-
-Atom types must range from 1 to specified # of types.
-
-E: Invalid density in Atoms section of data file
-
-Density value cannot be <= 0.0.
-
-E: Assigning ellipsoid parameters to non-ellipsoid atom
-
-Self-explanatory.
-
-E: Invalid shape in Ellipsoids section of data file
-
-Self-explanatory.
-
-*/

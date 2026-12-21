@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,7 +13,7 @@
 ------------------------------------------------------------------------- */
 
 #include "compute_temp_partial.h"
-#include <mpi.h>
+
 #include "atom.h"
 #include "update.h"
 #include "force.h"
@@ -37,9 +38,9 @@ ComputeTempPartial::ComputeTempPartial(LAMMPS *lmp, int narg, char **arg) :
   tempflag = 1;
   tempbias = 1;
 
-  xflag = force->inumeric(FLERR,arg[3]);
-  yflag = force->inumeric(FLERR,arg[4]);
-  zflag = force->inumeric(FLERR,arg[5]);
+  xflag = utils::inumeric(FLERR,arg[3],false,lmp);
+  yflag = utils::inumeric(FLERR,arg[4],false,lmp);
+  zflag = utils::inumeric(FLERR,arg[5],false,lmp);
   if ((xflag != 0 && xflag != 1) || (yflag != 0 && yflag != 1)
       || (zflag != 0 && zflag != 1))
     error->all(FLERR,"Illegal compute temp/partial command");
@@ -47,7 +48,7 @@ ComputeTempPartial::ComputeTempPartial(LAMMPS *lmp, int narg, char **arg) :
     error->all(FLERR,"Compute temp/partial cannot use vz for 2d systemx");
 
   maxbias = 0;
-  vbiasall = NULL;
+  vbiasall = nullptr;
   vector = new double[size_vector];
 }
 
@@ -55,6 +56,7 @@ ComputeTempPartial::ComputeTempPartial(LAMMPS *lmp, int narg, char **arg) :
 
 ComputeTempPartial::~ComputeTempPartial()
 {
+  if (copymode) return;
   memory->destroy(vbiasall);
   delete [] vector;
 }
@@ -76,7 +78,7 @@ void ComputeTempPartial::setup()
 void ComputeTempPartial::dof_compute()
 {
   adjust_dof_fix();
-  natoms_temp = group->count(igroup);
+  natoms_temp = (double)group->count(igroup);
   int nper = xflag+yflag+zflag;
   dof = nper * natoms_temp;
 
@@ -124,8 +126,8 @@ double ComputeTempPartial::compute_scalar()
 
   MPI_Allreduce(&t,&scalar,1,MPI_DOUBLE,MPI_SUM,world);
   if (dynamic) dof_compute();
-  if (dof < 0.0 && natoms_temp > 0.0)
-    error->all(FLERR,"Temperature compute degrees of freedom < 0");
+  if ((dof < 0.0) && (natoms_temp > 0.0))
+    error->all(FLERR, Error::NOLASTLINE, "Temperature compute {} degrees of freedom < 0", id);
   scalar *= tfactor;
   return scalar;
 }

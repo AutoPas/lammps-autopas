@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -18,18 +19,21 @@
                         added forcezero ls
    Sources: Numerical Recipes frprmn routine
             "Conjugate Gradient Method Without the Agonizing Pain" by
-            JR Shewchuk, http://www-2.cs.cmu.edu/~jrs/jrspapers.html#cg
+            JR Shewchuk, https://www.cs.cmu.edu/~quake-papers/painless-conjugate-gradient.pdf
 ------------------------------------------------------------------------- */
 
 #include "min_linesearch.h"
-#include <mpi.h>
-#include <cmath>
+
 #include "atom.h"
-#include "modify.h"
+#include "error.h"
 #include "fix_minimize.h"
-#include "pair.h"
+#include "modify.h"
 #include "output.h"
+#include "pair.h"
 #include "thermo.h"
+#include "update.h"
+
+#include <cmath>
 
 using namespace LAMMPS_NS;
 
@@ -40,32 +44,32 @@ using namespace LAMMPS_NS;
 // EMACH = machine accuracy limit of energy changes (1.0e-8)
 // EPS_QUAD = tolerance for quadratic projection
 
-#define ALPHA_MAX 1.0
-#define ALPHA_REDUCE 0.5
-#define BACKTRACK_SLOPE 0.4
-#define QUADRATIC_TOL 0.1
-//#define EMACH 1.0e-8
-#define EMACH 1.0e-8
-#define EPS_QUAD 1.0e-28
+static constexpr double ALPHA_MAX = 1.0;
+static constexpr double ALPHA_REDUCE = 0.5;
+static constexpr double BACKTRACK_SLOPE = 0.4;
+static constexpr double QUADRATIC_TOL = 0.1;
+static constexpr double EMACH = 1.0e-8;
+static constexpr double EPS_QUAD = 1.0e-28;
 
 /* ---------------------------------------------------------------------- */
 
-MinLineSearch::MinLineSearch(LAMMPS *lmp) : Min(lmp)
+MinLineSearch::MinLineSearch(LAMMPS *lmp) : Min(lmp), x0(nullptr), g(nullptr), h(nullptr)
 {
   searchflag = 1;
-  gextra = hextra = NULL;
-  x0extra_atom = gextra_atom = hextra_atom = NULL;
+  gextra = hextra = nullptr;
+  x0extra_atom = gextra_atom = hextra_atom = nullptr;
+  linemin = nullptr;
 }
 
 /* ---------------------------------------------------------------------- */
 
 MinLineSearch::~MinLineSearch()
 {
-  delete [] gextra;
-  delete [] hextra;
-  delete [] x0extra_atom;
-  delete [] gextra_atom;
-  delete [] hextra_atom;
+  delete[] gextra;
+  delete[] hextra;
+  delete[] x0extra_atom;
+  delete[] gextra_atom;
+  delete[] hextra_atom;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -74,18 +78,23 @@ void MinLineSearch::init()
 {
   Min::init();
 
-  if (linestyle == 0) linemin = &MinLineSearch::linemin_backtrack;
-  else if (linestyle == 1) linemin = &MinLineSearch::linemin_quadratic;
-  else if (linestyle == 2) linemin = &MinLineSearch::linemin_forcezero;
+  // spin_cubic and spin_none are only supported by the minimizers in the SPIN package
 
-  delete [] gextra;
-  delete [] hextra;
-  gextra = hextra = NULL;
+  if (linestyle == BACKTRACK) linemin = &MinLineSearch::linemin_backtrack;
+  else if (linestyle == QUADRATIC) linemin = &MinLineSearch::linemin_quadratic;
+  else if (linestyle == FORCEZERO) linemin = &MinLineSearch::linemin_forcezero;
+  else
+    error->all(FLERR, "Min_style {} supports only the min_modify line styles backtrack, "
+               "quadratic, and forcezero", update->minimize_style);
 
-  delete [] x0extra_atom;
-  delete [] gextra_atom;
-  delete [] hextra_atom;
-  x0extra_atom = gextra_atom = hextra_atom = NULL;
+  delete[] gextra;
+  delete[] hextra;
+  gextra = hextra = nullptr;
+
+  delete[] x0extra_atom;
+  delete[] gextra_atom;
+  delete[] hextra_atom;
+  x0extra_atom = gextra_atom = hextra_atom = nullptr;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -201,7 +210,7 @@ int MinLineSearch::linemin_backtrack(double eoriginal, double &alpha)
   // for atom coords, max amount = dmax
   // for extra per-atom dof, max amount = extra_max[]
   // for extra global dof, max amount is set by fix
-  // also insure alpha <= ALPHA_MAX
+  // also ensure alpha <= ALPHA_MAX
   // else will have to backtrack from huge value when forces are tiny
   // if all search dir components are already 0.0, exit with error
 
@@ -251,7 +260,7 @@ int MinLineSearch::linemin_backtrack(double eoriginal, double &alpha)
 
   // backtrack with alpha until energy decrease is sufficient
 
-  while (1) {
+  while (true) {
     ecurrent = alpha_step(alpha,1);
 
     // if energy change is better than ideal, exit with success
@@ -326,8 +335,8 @@ int MinLineSearch::linemin_quadratic(double eoriginal, double &alpha)
   int i,m,n;
   double fdothall,fdothme,hme,hmax,hmaxall;
   double de_ideal,de;
-  double delfh,engprev,relerr,alphaprev,fhprev,ff,fh,alpha0;
-  double dot[2],dotall[2];
+  double delfh,engprev,relerr,alphaprev,fhprev,fh,alpha0;
+  double dot,dotall;
   double *xatom,*x0atom,*fatom,*hatom;
   double alphamax;
 
@@ -353,7 +362,7 @@ int MinLineSearch::linemin_quadratic(double eoriginal, double &alpha)
   // for atom coords, max amount = dmax
   // for extra per-atom dof, max amount = extra_max[]
   // for extra global dof, max amount is set by fix
-  // also insure alphamax <= ALPHA_MAX
+  // also ensure alphamax <= ALPHA_MAX
   // else will have to backtrack from huge value when forces are tiny
   // if all search dir components are already 0.0, exit with error
 
@@ -410,15 +419,14 @@ int MinLineSearch::linemin_quadratic(double eoriginal, double &alpha)
   //        etmp-eoriginal+alphatmp*fdothall);
   // alpha_step(0.0,1);
 
-  while (1) {
+  while (true) {
     ecurrent = alpha_step(alpha,1);
 
     // compute new fh, alpha, delfh
 
-    dot[0] = dot[1] = 0.0;
+    dot = 0.0;
     for (i = 0; i < nvec; i++) {
-      dot[0] += fvec[i]*fvec[i];
-      dot[1] += fvec[i]*h[i];
+      dot += fvec[i]*h[i];
     }
     if (nextra_atom)
       for (m = 0; m < nextra_atom; m++) {
@@ -426,23 +434,17 @@ int MinLineSearch::linemin_quadratic(double eoriginal, double &alpha)
         hatom = hextra_atom[m];
         n = extra_nlen[m];
         for (i = 0; i < n; i++) {
-          dot[0] += fatom[i]*fatom[i];
-          dot[1] += fatom[i]*hatom[i];
+          dot += fatom[i]*hatom[i];
         }
       }
-    MPI_Allreduce(dot,dotall,2,MPI_DOUBLE,MPI_SUM,world);
+    MPI_Allreduce(&dot,&dotall,1,MPI_DOUBLE,MPI_SUM,world);
     if (nextra_global) {
       for (i = 0; i < nextra_global; i++) {
-        dotall[0] += fextra[i]*fextra[i];
-        dotall[1] += fextra[i]*hextra[i];
+        dotall += fextra[i]*hextra[i];
       }
     }
-    ff = dotall[0];
-    fh = dotall[1];
-    if (output->thermo->normflag) {
-      ff /= atom->natoms;
-      fh /= atom->natoms;
-    }
+    fh = dotall;
+    if (output->thermo->normflag) fh /= atom->natoms;
 
     delfh = fh - fhprev;
 
@@ -541,10 +543,10 @@ pseudo code:
 
            // ZERO_ENERGY = 1e-12, is max allowed energy increase
            if (de > ZERO_ENERGY):
-              bactrack = true
+              backtrack = true
 
            // GRAD_TOL = 0.1
-           if ( (not backtrack) && (fabs(fhCurr/fh0) <= GRAD_TOL) ):
+           if ((not backtrack) && (fabs(fhCurr/fh0) <= GRAD_TOL)):
               // forces sufficiently reduced without energy increase
               EXIT with success
 
@@ -552,7 +554,7 @@ pseudo code:
            if ( fhCurr < 0):
               backtrack = true
 
-           if (bactrack):
+           if (backtrack):
               // forces along search direction changed sign
               if (fhCurr < 0):
                  Get alpha_del by solving for zero
@@ -632,7 +634,7 @@ int MinLineSearch::linemin_forcezero(double eoriginal, double &alpha)
   // for extra per-atom dof, max amount = extra_max[]
   // for extra global dof, max amount is set by fix
 
-  // also insure alpha <= ALPHA_MAX else will have
+  // also ensure alpha <= ALPHA_MAX else will have
   // to backtrack from huge value when forces are tiny
 
   // if all search dir components are already 0.0, exit with error
@@ -692,9 +694,9 @@ int MinLineSearch::linemin_forcezero(double eoriginal, double &alpha)
   // choosing the initial alpha that we'll use
   // rough estimate that'll decrease energy to 1/10
 
-  alpha_init = 0.1*fabs(eoriginal)/fdothall;
+  alpha_init = MAX(EPS_QUAD, 0.1*fabs(eoriginal)/fdothall);
 
-  // initialize aplha to 0.0
+  // initialize alpha to 0.0
 
   alpha = 0.0;
 
@@ -706,7 +708,7 @@ int MinLineSearch::linemin_forcezero(double eoriginal, double &alpha)
 
   // main linesearch loop
 
-  while (1) {
+  while (true) {
     backtrack = false;
     fhPrev = fhCurr;
     engPrev = engCurr;
@@ -806,7 +808,7 @@ int MinLineSearch::linemin_forcezero(double eoriginal, double &alpha)
 
       if (hmaxall*alpha_del <= MIN_ALPHA_FAC) {
 
-        // undo all line minization moves
+        // undo all line minimization moves
 
         engCurr = alpha_step(0.0,1);
         ecurrent= engCurr;

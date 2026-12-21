@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -14,17 +14,11 @@
 #ifndef LMP_SUFFIX_H
 #define LMP_SUFFIX_H
 
-namespace LAMMPS_NS {
 
-namespace Suffix {
-  static const int NONE = 0;
-  static const int OPT  = 1<<0;
-  static const int GPU  = 1<<1;
-  static const int OMP  = 1<<2;
-  static const int INTEL  = 1<<3;
-  static const int AUTOPAS  = 1<<4;
+
+namespace LAMMPS_NS::Suffix {
+  enum { NONE = 0, OPT = 1 << 0, GPU = 1 << 1, OMP = 1 << 2, INTEL = 1 << 3, KOKKOS = 1 << 4, AUTOPAS = 1 << 5 };
 }
 
-}
 
 #endif

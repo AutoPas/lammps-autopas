@@ -1,7 +1,7 @@
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,51 +16,49 @@
 ------------------------------------------------------------------------- */
 
 #include "fix_qeq_point.h"
-#include <cmath>
-#include <cstring>
+
 #include "atom.h"
 #include "comm.h"
-#include "neighbor.h"
-#include "neigh_list.h"
-#include "neigh_request.h"
-#include "update.h"
-#include "force.h"
-#include "group.h"
-#include "kspace.h"
-#include "respa.h"
-#include "memory.h"
 #include "error.h"
+#include "force.h"
+#include "kspace.h"
+#include "memory.h"
+#include "neigh_list.h"
+#include "neighbor.h"
+#include "update.h"
+
+#include <cmath>
+#include <cstring>
 
 using namespace LAMMPS_NS;
 
 /* ---------------------------------------------------------------------- */
 
-FixQEqPoint::FixQEqPoint(LAMMPS *lmp, int narg, char **arg) :
-  FixQEq(lmp, narg, arg) {}
+FixQEqPoint::FixQEqPoint(LAMMPS *lmp, int narg, char **arg) : FixQEq(lmp, narg, arg)
+{
+  if (narg == 10) {
+    if (strcmp(arg[8], "warn") == 0) {
+      maxwarn = utils::logical(FLERR, arg[9], false, lmp);
+    } else
+      error->all(FLERR, "Illegal fix qeq/point command");
+  } else if (narg > 8)
+    error->all(FLERR, "Illegal fix qeq/point command");
+}
 
 /* ---------------------------------------------------------------------- */
 
 void FixQEqPoint::init()
 {
-  if (!atom->q_flag)
-    error->all(FLERR,"Fix qeq/point requires atom attribute q");
+  FixQEq::init();
 
-  ngroup = group->count(igroup);
-  if (ngroup == 0) error->all(FLERR,"Fix qeq/point group has no atoms");
-
-  int irequest = neighbor->request(this,instance_me);
-  neighbor->requests[irequest]->pair = 0;
-  neighbor->requests[irequest]->fix  = 1;
-  neighbor->requests[irequest]->half = 0;
-  neighbor->requests[irequest]->full = 1;
+  neighbor->add_request(this, NeighConst::REQ_FULL);
 
   int ntypes = atom->ntypes;
-  memory->create(shld,ntypes+1,ntypes+1,"qeq:shielding");
-
-  if (strstr(update->integrate_style,"respa"))
-    nlevels_respa = ((Respa *) update->integrate)->nlevels;
-
+  memory->destroy(shld);
+  memory->create(shld, ntypes + 1, ntypes + 1, "qeq:shielding");
 }
+
+// clang-format off
 
 /* ---------------------------------------------------------------------- */
 
@@ -78,6 +76,7 @@ void FixQEqPoint::pre_force(int /*vflag*/)
   init_matvec();
   matvecs = CG(b_s, s);         // CG on s - parallel
   matvecs += CG(b_t, t);        // CG on t - parallel
+  matvecs /= 2;
   calculate_Q();
 
   if (force->kspace) force->kspace->qsum_qsq();
@@ -95,21 +94,25 @@ void FixQEqPoint::init_matvec()
   inum = list->inum;
   ilist = list->ilist;
 
-  for( ii = 0; ii < inum; ++ii ) {
+  for (ii = 0; ii < inum; ++ii) {
     i = ilist[ii];
     if (atom->mask[i] & groupbit) {
-      Hdia_inv[i] = 1. / eta[ atom->type[i] ];
-      b_s[i]      = -( chi[atom->type[i]] + chizj[i] );
+      Hdia_inv[i] = 1. / eta[atom->type[i]];
+      b_s[i]      = -(chi[atom->type[i]] + chizj[i]);
       b_t[i]      = -1.0;
-      t[i] = t_hist[i][2] + 3 * ( t_hist[i][0] - t_hist[i][1] );
+      t[i] = t_hist[i][2] + 3 * (t_hist[i][0] - t_hist[i][1]);
       s[i] = 4*(s_hist[i][0]+s_hist[i][2])-(6*s_hist[i][1]+s_hist[i][3]);
+    } else {
+      // atoms outside the group act as fixed charges on the s-solution only
+      s[i] = atom->q[i];
+      t[i] = 0.0;
     }
   }
 
   pack_flag = 2;
-  comm->forward_comm_fix(this); //Dist_vector( s );
+  comm->forward_comm(this); //Dist_vector(s);
   pack_flag = 3;
-  comm->forward_comm_fix(this); //Dist_vector( t );
+  comm->forward_comm(this); //Dist_vector(t);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -129,42 +132,41 @@ void FixQEqPoint::compute_H()
   numneigh = list->numneigh;
   firstneigh = list->firstneigh;
 
-  // fill in the H matrix
+  // fill in the H matrix.  atoms outside the fix group keep their charge, but
+  // contribute to the electrostatic potential at the atoms in the group.  each
+  // pair is stored with both atoms with half the matrix element, so rows are
+  // also built for non-group atoms, but only with their neighbors in the group.
   m_fill = 0;
-  for( ii = 0; ii < inum; ii++ ) {
+  for (ii = 0; ii < inum; ii++) {
     i = ilist[ii];
-    if (mask[i] & groupbit) {
-      jlist = firstneigh[i];
-      jnum = numneigh[i];
-      H.firstnbr[i] = m_fill;
+    const bool igroup = mask[i] & groupbit;
+    jlist = firstneigh[i];
+    jnum = numneigh[i];
+    H.firstnbr[i] = m_fill;
 
-      for( jj = 0; jj < jnum; jj++ ) {
-        j = jlist[jj];
-        j &= NEIGHMASK;
+    for (jj = 0; jj < jnum; jj++) {
+      j = jlist[jj];
+      j &= NEIGHMASK;
+      if (!igroup && !(mask[j] & groupbit)) continue;
 
-        dx = x[j][0] - x[i][0];
-        dy = x[j][1] - x[i][1];
-        dz = x[j][2] - x[i][2];
-        r_sqr = dx*dx + dy*dy + dz*dz;
+      dx = x[j][0] - x[i][0];
+      dy = x[j][1] - x[i][1];
+      dz = x[j][2] - x[i][2];
+      r_sqr = dx*dx + dy*dy + dz*dz;
 
-        if (r_sqr <= cutoff_sq) {
-          H.jlist[m_fill] = j;
-          r = sqrt(r_sqr);
-          H.val[m_fill] = 0.5/r;
-          m_fill++;
-        }
+      if (r_sqr <= cutoff_sq) {
+        H.jlist[m_fill] = j;
+        r = sqrt(r_sqr);
+        H.val[m_fill] = 0.5/r;
+        m_fill++;
       }
-      H.numnbrs[i] = m_fill - H.firstnbr[i];
     }
+    H.numnbrs[i] = m_fill - H.firstnbr[i];
   }
 
-  if (m_fill >= H.m) {
-    char str[128];
-    sprintf(str,"H matrix size has been exceeded: m_fill=%d H.m=%d\n",
-             m_fill, H.m );
-    error->warning(FLERR,str);
-    error->all(FLERR,"Fix qeq/point has insufficient QEq matrix size");
-  }
+  if (m_fill >= H.m)
+    error->all(FLERR,"Fix qeq/point has insufficient H matrix "
+                                 "size: m_fill={} H.m={}\n",m_fill, H.m);
 }
 
 /* ---------------------------------------------------------------------- */

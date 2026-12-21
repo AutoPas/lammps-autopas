@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,23 +13,24 @@
 ------------------------------------------------------------------------- */
 
 #include "fix_rx_kokkos.h"
-#include <cstring>
-#include "atom_masks.h"
+
 #include "atom_kokkos.h"
-#include "force.h"
-#include "memory_kokkos.h"
-#include "update.h"
-#include "modify.h"
-#include "neighbor.h"
-#include "neigh_list_kokkos.h"
-#include "neigh_request.h"
-#include "error.h"
-#include "math_special_kokkos.h"
+#include "atom_masks.h"
 #include "comm.h"
 #include "domain.h"
+#include "error.h"
+#include "fix_property_atom.h"
+#include "force.h"
 #include "kokkos.h"
+#include "math_special_kokkos.h"
+#include "memory_kokkos.h"
+#include "modify.h"
+#include "neigh_request.h"
+#include "neighbor.h"
+#include "update.h"
 
 #include <cfloat> // DBL_EPSILON
+#include <cmath>
 
 using namespace LAMMPS_NS;
 using namespace FixConst;
@@ -47,21 +49,12 @@ using namespace MathSpecialKokkos;
 enum{NONE,HARMONIC};
 enum{LUCY};
 
-namespace /* anonymous */
-{
-
-typedef double TimerType;
-TimerType getTimeStamp(void) { return MPI_Wtime(); }
-double getElapsedTime( const TimerType &t0, const TimerType &t1) { return t1-t0; }
-
-} // end namespace
-
 /* ---------------------------------------------------------------------- */
 
 template <typename DeviceType>
 FixRxKokkos<DeviceType>::FixRxKokkos(LAMMPS *lmp, int narg, char **arg) :
   FixRX(lmp, narg, arg),
-  pairDPDEKK(NULL),
+  pairDPDEKK(nullptr),
   update_kinetics_data(true)
 {
   kokkosable = 1;
@@ -71,26 +64,49 @@ FixRxKokkos<DeviceType>::FixRxKokkos(LAMMPS *lmp, int narg, char **arg) :
   datamask_modify = EMPTY_MASK;
 
   k_error_flag = DAT::tdual_int_scalar("FixRxKokkos::k_error_flag");
-
-  //printf("Inside FixRxKokkos::FixRxKokkos\n");
 }
 
 template <typename DeviceType>
 FixRxKokkos<DeviceType>::~FixRxKokkos()
 {
-  //printf("Inside FixRxKokkos::~FixRxKokkos copymode= %d\n", copymode);
   if (copymode) return;
+
+  memoryKK->destroy_kokkos(k_species_ind_to_atom_prop_ind,
+                           species_ind_to_atom_prop_ind);
+
+  memoryKK->destroy_kokkos(k_species_ind_to_atom_prop_ind_old,
+                           species_ind_to_atom_prop_ind_old);
 
   if (localTempFlag)
     memoryKK->destroy_kokkos(k_dpdThetaLocal, dpdThetaLocal);
 
   memoryKK->destroy_kokkos(k_sumWeights, sumWeights);
-  //memoryKK->destroy_kokkos(k_sumWeights);
+}
 
-  //delete [] scratchSpace;
-  memoryKK->destroy_kokkos(d_scratchSpace);
+/* ---------------------------------------------------------------------- */
 
-  memoryKK->destroy_kokkos(k_cutsq);
+template <typename DeviceType>
+const DAT::tdual_int_1d & FixRxKokkos<DeviceType>::get_k_species_ind_to_atom_prop_ind() const {
+  return k_species_ind_to_atom_prop_ind;
+}
+
+template <typename DeviceType>
+const DAT::tdual_int_1d & FixRxKokkos<DeviceType>::get_k_species_ind_to_atom_prop_ind_old() const {
+  return k_species_ind_to_atom_prop_ind_old;
+}
+
+template <typename DeviceType>
+void FixRxKokkos<DeviceType>::allocate_species_ind_to_atom_prop_ind_array() {
+  k_species_ind_to_atom_prop_ind.modify_host();
+  k_species_ind_to_atom_prop_ind_old.modify_host();
+
+  memoryKK->create_kokkos(k_species_ind_to_atom_prop_ind,
+                          species_ind_to_atom_prop_ind,
+                          nspecies, "fix:species_ind_to_atom_prop_ind");
+
+  memoryKK->create_kokkos(k_species_ind_to_atom_prop_ind_old,
+                          species_ind_to_atom_prop_ind_old,
+                          nspecies, "fix:species_ind_to_atom_prop_ind_old");
 }
 
 /* ---------------------------------------------------------------------- */
@@ -101,8 +117,14 @@ void FixRxKokkos<DeviceType>::post_constructor()
   // Run the parents and then reset one value.
   FixRX::post_constructor();
 
+  k_species_ind_to_atom_prop_ind.modify_host();
+  k_species_ind_to_atom_prop_ind.template sync<DeviceType>();
+
+  k_species_ind_to_atom_prop_ind_old.modify_host();
+  k_species_ind_to_atom_prop_ind_old.template sync<DeviceType>();
+
   // Need a copy of this
-  this->my_restartFlag = modify->fix[modify->nfix-1]->restart_reset;
+  this->my_restartFlag = fix_species->restart_reset;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -110,54 +132,32 @@ void FixRxKokkos<DeviceType>::post_constructor()
 template <typename DeviceType>
 void FixRxKokkos<DeviceType>::init()
 {
-  //printf("Inside FixRxKokkos::init\n");
-
-  // Call the parent's version.
-  //FixRX::init();
-
   pairDPDE = (PairDPDfdtEnergy *) force->pair_match("dpd/fdt/energy",1);
-  if (pairDPDE == NULL)
+  if (pairDPDE == nullptr)
     pairDPDE = (PairDPDfdtEnergy *) force->pair_match("dpd/fdt/energy/kk",1);
 
-  if (pairDPDE == NULL)
-    error->all(FLERR,"Must use pair_style dpd/fdt/energy with fix rx");
+  if (pairDPDE == nullptr)
+    error->all(FLERR, Error::NOLASTLINE, "Must use pair_style dpd/fdt/energy with fix rx");
 
-  pairDPDEKK = dynamic_cast<decltype(pairDPDEKK)>(pairDPDE);
-  if (pairDPDEKK == NULL)
-    error->all(FLERR,"Must use pair_style dpd/fdt/energy/kk with fix rx/kk");
+  pairDPDEKK = PairDPDfdtEnergyKokkos<DeviceType>::cast(pairDPDE);
+  if (pairDPDEKK == nullptr)
+    error->all(FLERR, Error::NOLASTLINE, "Must use pair_style dpd/fdt/energy/kk with fix rx/kk");
 
-  bool eos_flag = false;
-  for (int i = 0; i < modify->nfix; i++)
-    if (strncmp(modify->fix[i]->style,"eos/table/rx",3) == 0) eos_flag = true;
-  if(!eos_flag) error->all(FLERR,"fix rx requires fix eos/table/rx to be specified");
+  auto fixes = modify->get_fix_by_style("^eos/table/rx");
+  if (fixes.empty())
+    error->all(FLERR, Error::NOLASTLINE, "fix rx requires fix eos/table/rx to be specified");
 
   if (update_kinetics_data)
     create_kinetics_data();
 
-  // From FixRX::init()
   // need a half neighbor list
   // built whenever re-neighboring occurs
 
-  int irequest = neighbor->request(this,instance_me);
-  neighbor->requests[irequest]->pair = 0;
-  neighbor->requests[irequest]->fix = 1;
-
-  // Update the neighbor data for Kokkos.
-  int neighflag = lmp->kokkos->neighflag;
-
-  neighbor->requests[irequest]->
-    kokkos_host = Kokkos::Impl::is_same<DeviceType,LMPHostType>::value &&
-    !Kokkos::Impl::is_same<DeviceType,LMPDeviceType>::value;
-  neighbor->requests[irequest]->
-    kokkos_device = Kokkos::Impl::is_same<DeviceType,LMPDeviceType>::value;
-
-  if (neighflag == FULL) {
-    neighbor->requests[irequest]->full = 1;
-    neighbor->requests[irequest]->half = 0;
-  } else { //if (neighflag == HALF || neighflag == HALFTHREAD)
-    neighbor->requests[irequest]->full = 0;
-    neighbor->requests[irequest]->half = 1;
-  }
+  auto request = neighbor->add_request(this);
+  request->set_kokkos_host(std::is_same_v<DeviceType,LMPHostType> &&
+                           !std::is_same_v<DeviceType,LMPDeviceType>);
+  request->set_kokkos_device(std::is_same_v<DeviceType,LMPDeviceType>);
+  if (lmp->kokkos->neighflag == FULL) request->enable_full();
 }
 
 /* ---------------------------------------------------------------------- */
@@ -165,7 +165,6 @@ void FixRxKokkos<DeviceType>::init()
 template <typename DeviceType>
 void FixRxKokkos<DeviceType>::init_list(int, class NeighList* ptr)
 {
-  //printf("Inside FixRxKokkos::init_list\n");
   this->list = ptr;
 }
 
@@ -219,6 +218,8 @@ void FixRxKokkos<DeviceType>::rk4(const double t_stop, double *y, double *rwork,
 
 template <typename DeviceType>
   template <typename VectorType, typename UserDataType>
+// NOLINTNEXTLINE
+KOKKOS_INLINE_FUNCTION
 void FixRxKokkos<DeviceType>::k_rk4(const double t_stop, VectorType& y, VectorType& rwork, UserDataType& userData) const
 {
   VectorType k1( rwork );
@@ -239,24 +240,24 @@ void FixRxKokkos<DeviceType>::k_rk4(const double t_stop, VectorType& y, VectorTy
 
     // k2
     for (int ispecies = 0; ispecies < nspecies; ispecies++)
-      yp[ispecies] = y[ispecies] + 0.5*h*k1[ispecies];
+      yp[ispecies] = static_cast<KK_FLOAT>(static_cast<double>(y[ispecies]) + 0.5*h*static_cast<double>(k1[ispecies]));
 
     k_rhs(0.0,yp,k2, userData);
 
     // k3
     for (int ispecies = 0; ispecies < nspecies; ispecies++)
-      yp[ispecies] = y[ispecies] + 0.5*h*k2[ispecies];
+      yp[ispecies] = static_cast<KK_FLOAT>(static_cast<double>(y[ispecies]) + 0.5*h*static_cast<double>(k2[ispecies]));
 
     k_rhs(0.0,yp,k3, userData);
 
     // k4
     for (int ispecies = 0; ispecies < nspecies; ispecies++)
-      yp[ispecies] = y[ispecies] + h*k3[ispecies];
+      yp[ispecies] = static_cast<KK_FLOAT>(static_cast<double>(y[ispecies]) + h*static_cast<double>(k3[ispecies]));
 
     k_rhs(0.0,yp,k4, userData);
 
     for (int ispecies = 0; ispecies < nspecies; ispecies++)
-      y[ispecies] += h*(k1[ispecies]/6.0 + k2[ispecies]/3.0 + k3[ispecies]/3.0 + k4[ispecies]/6.0);
+      y[ispecies] += static_cast<KK_FLOAT>(h*(static_cast<double>(k1[ispecies])/6.0 + static_cast<double>(k2[ispecies])/3.0 + static_cast<double>(k3[ispecies])/3.0 + static_cast<double>(k4[ispecies])/6.0));
 
   } // end for (int step...
 
@@ -278,6 +279,8 @@ void FixRxKokkos<DeviceType>::k_rk4(const double t_stop, VectorType& y, VectorTy
 
 template <typename DeviceType>
   template <typename VectorType, typename UserDataType>
+// NOLINTNEXTLINE
+KOKKOS_INLINE_FUNCTION
 void FixRxKokkos<DeviceType>::k_rkf45_step (const int neq, const double h, VectorType& y, VectorType& y_out, VectorType& rwk, UserDataType& userData) const
 {
    const double c21=0.25;
@@ -319,41 +322,41 @@ void FixRxKokkos<DeviceType>::k_rkf45_step (const int neq, const double h, Vecto
    // 1)
    k_rhs (0.0, y, f1, userData);
 
-   for (int k = 0; k < neq; k++){
-      f1[k] *= h;
-      ytmp[k] = y[k] + c21 * f1[k];
+   for (int k = 0; k < neq; k++) {
+      f1[k] = static_cast<KK_FLOAT>(static_cast<double>(f1[k]) * h);
+      ytmp[k] = static_cast<KK_FLOAT>(static_cast<double>(y[k]) + c21 * static_cast<double>(f1[k]));
    }
 
    // 2)
    k_rhs(0.0, ytmp, f2, userData);
 
-   for (int k = 0; k < neq; k++){
-      f2[k] *= h;
-      ytmp[k] = y[k] + c31 * f1[k] + c32 * f2[k];
+   for (int k = 0; k < neq; k++) {
+      f2[k] = static_cast<KK_FLOAT>(static_cast<double>(f2[k]) * h);
+      ytmp[k] = static_cast<KK_FLOAT>(static_cast<double>(y[k]) + c31 * static_cast<double>(f1[k]) + c32 * static_cast<double>(f2[k]));
    }
 
    // 3)
    k_rhs(0.0, ytmp, f3, userData);
 
    for (int k = 0; k < neq; k++) {
-      f3[k] *= h;
-      ytmp[k] = y[k] + c41 * f1[k] + c42 * f2[k] + c43 * f3[k];
+      f3[k] = static_cast<KK_FLOAT>(static_cast<double>(f3[k]) * h);
+      ytmp[k] = static_cast<KK_FLOAT>(static_cast<double>(y[k]) + c41 * static_cast<double>(f1[k]) + c42 * static_cast<double>(f2[k]) + c43 * static_cast<double>(f3[k]));
    }
 
    // 4)
    k_rhs(0.0, ytmp, f4, userData);
 
    for (int k = 0; k < neq; k++) {
-      f4[k] *= h;
-      ytmp[k] = y[k] + c51 * f1[k] + c52 * f2[k] + c53 * f3[k] + c54 * f4[k];
+      f4[k] = static_cast<KK_FLOAT>(static_cast<double>(f4[k]) * h);
+      ytmp[k] = static_cast<KK_FLOAT>(static_cast<double>(y[k]) + c51 * static_cast<double>(f1[k]) + c52 * static_cast<double>(f2[k]) + c53 * static_cast<double>(f3[k]) + c54 * static_cast<double>(f4[k]));
    }
 
    // 5)
    k_rhs(0.0, ytmp, f5, userData);
 
    for (int k = 0; k < neq; k++) {
-      f5[k] *= h;
-      ytmp[k] = y[k] + c61*f1[k] + c62*f2[k] + c63*f3[k] + c64*f4[k] + c65*f5[k];
+      f5[k] = static_cast<KK_FLOAT>(static_cast<double>(f5[k]) * h);
+      ytmp[k] = static_cast<KK_FLOAT>(static_cast<double>(y[k]) + c61*static_cast<double>(f1[k]) + c62*static_cast<double>(f2[k]) + c63*static_cast<double>(f3[k]) + c64*static_cast<double>(f4[k]) + c65*static_cast<double>(f5[k]));
    }
 
    // 6)
@@ -362,31 +365,30 @@ void FixRxKokkos<DeviceType>::k_rkf45_step (const int neq, const double h, Vecto
    for (int k = 0; k < neq; k++)
    {
       //const double f6 = h * ydot[k];
-      f6[k] *= h;
+      f6[k] = static_cast<KK_FLOAT>(static_cast<double>(f6[k]) * h);
 
       // 5th-order solution.
-      const double r5 = b1*f1[k] + b3*f3[k] + b4*f4[k] + b5*f5[k] + b6*f6[k];
+      const double r5 = b1*static_cast<double>(f1[k]) + b3*static_cast<double>(f3[k]) + b4*static_cast<double>(f4[k]) + b5*static_cast<double>(f5[k]) + b6*static_cast<double>(f6[k]);
 
       // 4th-order solution.
-      const double r4 = a1*f1[k] + a3*f3[k] + a4*f4[k] + a5*f5[k];
+      const double r4 = a1*static_cast<double>(f1[k]) + a3*static_cast<double>(f3[k]) + a4*static_cast<double>(f4[k]) + a5*static_cast<double>(f5[k]);
 
       // Truncation error: difference between 4th and 5th-order solutions.
-      rwk[k] = fabs(r5 - r4);
+      rwk[k] = static_cast<KK_FLOAT>(fabs(r5 - r4));
 
       // Update solution.
     //y_out[k] = y[k] + r5; // Local extrapolation
-      y_out[k] = y[k] + r4;
+      y_out[k] = static_cast<KK_FLOAT>(static_cast<double>(y[k]) + r4);
    }
-
-   return;
 }
 
 template <typename DeviceType>
   template <typename VectorType, typename UserDataType>
-int FixRxKokkos<DeviceType>::k_rkf45_h0
-                    (const int neq, const double t, const double t_stop,
-                     const double hmin, const double hmax,
-                     double& h0, VectorType& y, VectorType& rwk, UserDataType& userData) const
+// NOLINTNEXTLINE
+KOKKOS_INLINE_FUNCTION
+int FixRxKokkos<DeviceType>::k_rkf45_h0 (const int neq, const double t, const double /*t_stop*/,
+                                         const double hmin, const double hmax,
+                                         double& h0, VectorType& y, VectorType& rwk, UserDataType& userData) const
 {
    // Set lower and upper bounds on h0, and take geometric mean as first trial value.
    // Exit with this value if the bounds cross each other.
@@ -414,34 +416,29 @@ int FixRxKokkos<DeviceType>::k_rkf45_h0
    // compute ydot at t=t0
    k_rhs (t, y, ydot, userData);
 
-   while(1)
+   while (true)
    {
       // Estimate y'' with finite-difference ...
 
       for (int k = 0; k < neq; k++)
-         y1[k] = y[k] + hg * ydot[k];
+         y1[k] = static_cast<KK_FLOAT>(static_cast<double>(y[k]) + hg * static_cast<double>(ydot[k]));
 
       // compute y' at t1
       k_rhs (t + hg, y1, ydot1, userData);
 
       // Compute WRMS norm of y''
       double yddnrm = 0.0;
-      for (int k = 0; k < neq; k++){
-         double ydd = (ydot1[k] - ydot[k]) / hg;
-         double wterr = ydd / (relTol * fabs( y[k] ) + absTol);
+      for (int k = 0; k < neq; k++) {
+         double ydd = static_cast<double>(ydot1[k] - ydot[k]) / hg;
+         double wterr = ydd / (relTol * fabs( static_cast<double>(y[k]) ) + absTol);
          yddnrm += wterr * wterr;
       }
 
       yddnrm = sqrt( yddnrm / double(neq) );
 
-      //std::cout << "iter " << _iter << " hg " << hg << " y'' " << yddnrm << std::endl;
-      //std::cout << "ydot " << ydot[neq-1] << std::endl;
-
       // should we accept this?
-      if (hnew_is_ok || iter == max_iters){
+      if (hnew_is_ok || iter == max_iters) {
          hnew = hg;
-         //if (iter == max_iters)
-         //   fprintf(stderr, "ERROR_HIN_MAX_ITERS\n");
          break;
       }
 
@@ -452,16 +449,14 @@ int FixRxKokkos<DeviceType>::k_rkf45_h0
       double hrat = hnew / hg;
 
       // Accept this value ... the bias factor should bring it within range.
-      if ( (hrat > 0.5) && (hrat < 2.0) )
+      if ((hrat > 0.5) && (hrat < 2.0))
          hnew_is_ok = true;
 
       // If y'' is still bad after a few iterations, just accept h and give up.
-      if ( (iter > 1) && hrat > 2.0 ) {
+      if ((iter > 1) && hrat > 2.0) {
          hnew = hg;
          hnew_is_ok = true;
       }
-
-      //printf("iter=%d, yddnrw=%e, hnew=%e, hmin=%e, hmax=%e\n", iter, yddnrm, hnew, hmin, hmax);
 
       hg = hnew;
       iter ++;
@@ -471,13 +466,14 @@ int FixRxKokkos<DeviceType>::k_rkf45_h0
    h0 = hnew * 0.5;
    h0 = fmax(h0, hmin);
    h0 = fmin(h0, hmax);
-   //printf("h0=%e, hmin=%e, hmax=%e\n", h0, hmin, hmax);
 
    return (iter + 1);
 }
 
 template <typename DeviceType>
   template <typename VectorType, typename UserDataType>
+// NOLINTNEXTLINE
+KOKKOS_INLINE_FUNCTION
 void FixRxKokkos<DeviceType>::k_rkf45(const int neq, const double t_stop, VectorType& y, VectorType& rwork, UserDataType& userData, CounterType& counter) const
 {
   // Rounding coefficient.
@@ -506,19 +502,13 @@ void FixRxKokkos<DeviceType>::k_rkf45(const int neq, const double t_stop, Vector
 
   double t = 0.0;
 
-  if (h < h_min){
-    //fprintf(stderr,"hin not implemented yet\n");
-    //exit(-1);
+  if (h < h_min)
     nfe = k_rkf45_h0 (neq, t, t_stop, h_min, h_max, h, y, rwork, userData);
-  }
-
-  //printf("t= %e t_stop= %e h= %e\n", t, t_stop, h);
 
   // Integrate until we reach the end time.
-  while (fabs(t - t_stop) > tround)
-  {
-    VectorType& yout = rwork;
-    VectorType  eout ( &yout[neq] );
+  while (fabs(t - t_stop) > tround) {
+    VectorType &yout = rwork;
+    VectorType  eout(&yout[neq]);
 
     // Take a trial step.
     k_rkf45_step (neq, h, y, yout, eout, userData);
@@ -526,15 +516,15 @@ void FixRxKokkos<DeviceType>::k_rkf45(const int neq, const double t_stop, Vector
     // Estimate the solution error.
       // ... weighted 2-norm of the error.
       double err2 = 0.0;
-      for (int k = 0; k < neq; k++){
-        const double wterr = eout[k] / (relTol * fabs( y[k] ) + absTol);
+      for (int k = 0; k < neq; k++) {
+        const double wterr = static_cast<double>(eout[k]) / (relTol * fabs( static_cast<double>(y[k]) ) + absTol);
         err2 += wterr * wterr;
       }
 
     double err = fmax( uround, sqrt( err2 / double(nspecies) ));
 
     // Accept the solution?
-    if (err <= 1.0 || h <= h_min){
+    if (err <= 1.0 || h <= h_min) {
       t += h;
       nst++;
 
@@ -567,8 +557,7 @@ void FixRxKokkos<DeviceType>::k_rkf45(const int neq, const double t_stop, Vector
     nit++;
     nfe += 6;
 
-    if (maxIters && nit > maxIters){
-      //fprintf(stderr,"atom[%d] took too many iterations in rkf45 %d %e %e\n", id, nit, t, t_stop);
+    if (maxIters && nit > maxIters) {
       counter.nFails ++;
       break;
       // We should set an error here so that the solution is not used!
@@ -579,8 +568,6 @@ void FixRxKokkos<DeviceType>::k_rkf45(const int neq, const double t_stop, Vector
   counter.nSteps += nst;
   counter.nIters += nit;
   counter.nFuncs += nfe;
-
-  //printf("id= %d nst= %d nit= %d\n", id, nst, nit);
 }
 /* ---------------------------------------------------------------------- */
 
@@ -639,7 +626,7 @@ void FixRxKokkos<DeviceType>::rkf45_step (const int neq, const double h, double 
    // 1)
    rhs (0.0, y, f1, v_param);
 
-   for (int k = 0; k < neq; k++){
+   for (int k = 0; k < neq; k++) {
       f1[k] *= h;
       ytmp[k] = y[k] + c21 * f1[k];
    }
@@ -647,7 +634,7 @@ void FixRxKokkos<DeviceType>::rkf45_step (const int neq, const double h, double 
    // 2)
    rhs(0.0, ytmp, f2, v_param);
 
-   for (int k = 0; k < neq; k++){
+   for (int k = 0; k < neq; k++) {
       f2[k] *= h;
       ytmp[k] = y[k] + c31 * f1[k] + c32 * f2[k];
    }
@@ -697,15 +684,12 @@ void FixRxKokkos<DeviceType>::rkf45_step (const int neq, const double h, double 
     //y_out[k] = y[k] + r5; // Local extrapolation
       y_out[k] = y[k] + r4;
    }
-
-   return;
 }
 
 template <typename DeviceType>
-int FixRxKokkos<DeviceType>::rkf45_h0
-                    (const int neq, const double t, const double t_stop,
-                     const double hmin, const double hmax,
-                     double& h0, double y[], double rwk[], void* v_params) const
+int FixRxKokkos<DeviceType>::rkf45_h0(const int neq, const double t, const double /*t_stop*/,
+                                      const double hmin, const double hmax,
+                                      double& h0, double y[], double rwk[], void* v_params) const
 {
    // Set lower and upper bounds on h0, and take geometric mean as first trial value.
    // Exit with this value if the bounds cross each other.
@@ -733,7 +717,7 @@ int FixRxKokkos<DeviceType>::rkf45_h0
    // compute ydot at t=t0
    rhs (t, y, ydot, v_params);
 
-   while(1)
+   while (true)
    {
       // Estimate y'' with finite-difference ...
 
@@ -745,7 +729,7 @@ int FixRxKokkos<DeviceType>::rkf45_h0
 
       // Compute WRMS norm of y''
       double yddnrm = 0.0;
-      for (int k = 0; k < neq; k++){
+      for (int k = 0; k < neq; k++) {
          double ydd = (ydot1[k] - ydot[k]) / hg;
          double wterr = ydd / (relTol * fabs( y[k] ) + absTol);
          yddnrm += wterr * wterr;
@@ -753,14 +737,9 @@ int FixRxKokkos<DeviceType>::rkf45_h0
 
       yddnrm = sqrt( yddnrm / double(neq) );
 
-      //std::cout << "iter " << _iter << " hg " << hg << " y'' " << yddnrm << std::endl;
-      //std::cout << "ydot " << ydot[neq-1] << std::endl;
-
       // should we accept this?
-      if (hnew_is_ok || iter == max_iters){
+      if (hnew_is_ok || iter == max_iters) {
          hnew = hg;
-         if (iter == max_iters)
-            fprintf(stderr, "ERROR_HIN_MAX_ITERS\n");
          break;
       }
 
@@ -771,16 +750,14 @@ int FixRxKokkos<DeviceType>::rkf45_h0
       double hrat = hnew / hg;
 
       // Accept this value ... the bias factor should bring it within range.
-      if ( (hrat > 0.5) && (hrat < 2.0) )
+      if ((hrat > 0.5) && (hrat < 2.0))
          hnew_is_ok = true;
 
       // If y'' is still bad after a few iterations, just accept h and give up.
-      if ( (iter > 1) && hrat > 2.0 ) {
+      if ((iter > 1) && hrat > 2.0) {
          hnew = hg;
          hnew_is_ok = true;
       }
-
-      //printf("iter=%d, yddnrw=%e, hnew=%e, hmin=%e, hmax=%e\n", iter, yddnrm, hnew, hmin, hmax);
 
       hg = hnew;
       iter ++;
@@ -790,7 +767,6 @@ int FixRxKokkos<DeviceType>::rkf45_h0
    h0 = hnew * 0.5;
    h0 = fmax(h0, hmin);
    h0 = fmin(h0, hmax);
-   //printf("h0=%e, hmin=%e, hmax=%e\n", h0, hmin, hmax);
 
    return (iter + 1);
 }
@@ -824,16 +800,12 @@ void FixRxKokkos<DeviceType>::rkf45(const int neq, const double t_stop, double *
 
   double t = 0.0;
 
-  if (h < h_min){
-    //fprintf(stderr,"hin not implemented yet\n");
-    //exit(-1);
+  if (h < h_min) {
     nfe = rkf45_h0 (neq, t, t_stop, h_min, h_max, h, y, rwork, v_param);
   }
 
-  //printf("t= %e t_stop= %e h= %e\n", t, t_stop, h);
-
   // Integrate until we reach the end time.
-  while (fabs(t - t_stop) > tround){
+  while (fabs(t - t_stop) > tround) {
     double *yout = rwork;
     double *eout = yout + neq;
 
@@ -843,7 +815,7 @@ void FixRxKokkos<DeviceType>::rkf45(const int neq, const double t_stop, double *
     // Estimate the solution error.
       // ... weighted 2-norm of the error.
       double err2 = 0.0;
-      for (int k = 0; k < neq; k++){
+      for (int k = 0; k < neq; k++) {
         const double wterr = eout[k] / (relTol * fabs( y[k] ) + absTol);
         err2 += wterr * wterr;
       }
@@ -851,7 +823,7 @@ void FixRxKokkos<DeviceType>::rkf45(const int neq, const double t_stop, double *
     double err = fmax( uround, sqrt( err2 / double(nspecies) ));
 
     // Accept the solution?
-    if (err <= 1.0 || h <= h_min){
+    if (err <= 1.0 || h <= h_min) {
       t += h;
       nst++;
 
@@ -884,8 +856,7 @@ void FixRxKokkos<DeviceType>::rkf45(const int neq, const double t_stop, double *
     nit++;
     nfe += 6;
 
-    if (maxIters && nit > maxIters){
-      //fprintf(stderr,"atom[%d] took too many iterations in rkf45 %d %e %e\n", id, nit, t, t_stop);
+    if (maxIters && nit > maxIters) {
       counter.nFails ++;
       break;
       // We should set an error here so that the solution is not used!
@@ -896,8 +867,6 @@ void FixRxKokkos<DeviceType>::rkf45(const int neq, const double t_stop, double *
   counter.nSteps += nst;
   counter.nIters += nit;
   counter.nFuncs += nfe;
-
-  //printf("id= %d nst= %d nit= %d\n", id, nst, nit);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -915,37 +884,32 @@ int FixRxKokkos<DeviceType>::rhs(double t, const double *y, double *dydt, void *
 /* ---------------------------------------------------------------------- */
 
 template <typename DeviceType>
-int FixRxKokkos<DeviceType>::rhs_dense(double t, const double *y, double *dydt, void *params) const
+int FixRxKokkos<DeviceType>::rhs_dense(double /*t*/, const double *y, double *dydt, void *params) const
 {
   UserRHSData *userData = (UserRHSData *) params;
 
   double *rxnRateLaw = userData->rxnRateLaw;
   double *kFor       = userData->kFor;
 
-  //const double VDPD = domain->xprd * domain->yprd * domain->zprd / atom->natoms;
-  //const int nspecies = atom->nspecies_dpd;
-
-  for(int ispecies=0; ispecies<nspecies; ispecies++)
+  for (int ispecies=0; ispecies<nspecies; ispecies++)
     dydt[ispecies] = 0.0;
 
   // Construct the reaction rate laws
-  for(int jrxn=0; jrxn<nreactions; jrxn++){
+  for (int jrxn=0; jrxn<nreactions; jrxn++) {
     double rxnRateLawForward = kFor[jrxn];
 
-    for(int ispecies=0; ispecies<nspecies; ispecies++){
+    for (int ispecies=0; ispecies<nspecies; ispecies++) {
       const double concentration = y[ispecies]/VDPD;
-      rxnRateLawForward *= pow( concentration, d_kineticsData.stoichReactants(jrxn,ispecies) );
-      //rxnRateLawForward *= pow(concentration,stoichReactants[jrxn][ispecies]);
+      rxnRateLawForward *= pow( concentration, static_cast<double>(d_kineticsData.stoichReactants(jrxn,ispecies)) );
     }
     rxnRateLaw[jrxn] = rxnRateLawForward;
   }
 
   // Construct the reaction rates for each species
-  for(int ispecies=0; ispecies<nspecies; ispecies++)
-    for(int jrxn=0; jrxn<nreactions; jrxn++)
+  for (int ispecies=0; ispecies<nspecies; ispecies++)
+    for (int jrxn=0; jrxn<nreactions; jrxn++)
     {
-      dydt[ispecies] += d_kineticsData.stoich(jrxn,ispecies) *VDPD*rxnRateLaw[jrxn];
-      //dydt[ispecies] += stoich[jrxn][ispecies]*VDPD*rxnRateLaw[jrxn];
+      dydt[ispecies] += static_cast<double>(d_kineticsData.stoich(jrxn,ispecies)) *VDPD*rxnRateLaw[jrxn];
     }
 
   return 0;
@@ -954,14 +918,12 @@ int FixRxKokkos<DeviceType>::rhs_dense(double t, const double *y, double *dydt, 
 /* ---------------------------------------------------------------------- */
 
 template <typename DeviceType>
-int FixRxKokkos<DeviceType>::rhs_sparse(double t, const double *y, double *dydt, void *v_params) const
+int FixRxKokkos<DeviceType>::rhs_sparse(double /*t*/, const double *y, double *dydt, void *v_params) const
 {
    UserRHSData *userData = (UserRHSData *) v_params;
 
-   //const double VDPD = domain->xprd * domain->yprd * domain->zprd / atom->natoms;
-
    #define kFor         (userData->kFor)
-   #define kRev         (NULL)
+   #define kRev         (nullptr)
    #define rxnRateLaw   (userData->rxnRateLaw)
    #define conc         (dydt)
    #define maxReactants (this->sparseKinetics_maxReactants)
@@ -979,21 +941,19 @@ int FixRxKokkos<DeviceType>::rhs_sparse(double t, const double *y, double *dydt,
    for (int i = 0; i < nreactions; ++i)
    {
       double rxnRateLawForward;
-      if (isIntegral(i)){
+      if (isIntegral(i)) {
          rxnRateLawForward = kFor[i] * powint( conc[ nuk(i,0) ], inu(i,0) );
-         for (int kk = 1; kk < maxReactants; ++kk){
+         for (int kk = 1; kk < maxReactants; ++kk) {
             const int k = nuk(i,kk);
             if (k == SparseKinetics_invalidIndex) break;
-            //if (k != SparseKinetics_invalidIndex)
                rxnRateLawForward *= powint( conc[k], inu(i,kk) );
          }
       } else {
-         rxnRateLawForward = kFor[i] * pow( conc[ nuk(i,0) ], nu(i,0) );
-         for (int kk = 1; kk < maxReactants; ++kk){
+         rxnRateLawForward = kFor[i] * pow( conc[ nuk(i,0) ], static_cast<double>(nu(i,0)) );
+         for (int kk = 1; kk < maxReactants; ++kk) {
             const int k = nuk(i,kk);
             if (k == SparseKinetics_invalidIndex) break;
-            //if (k != SparseKinetics_invalidIndex)
-               rxnRateLawForward *= pow( conc[k], nu(i,kk) );
+               rxnRateLawForward *= pow( conc[k], static_cast<double>(nu(i,kk)) );
          }
       }
 
@@ -1005,23 +965,21 @@ int FixRxKokkos<DeviceType>::rhs_sparse(double t, const double *y, double *dydt,
    for (int k = 0; k < nspecies; ++k)
       dydt[k] = 0.0;
 
-   for (int i = 0; i < nreactions; ++i){
+   for (int i = 0; i < nreactions; ++i) {
       // Reactants ...
-      dydt[ nuk(i,0) ] -= nu(i,0) * rxnRateLaw[i];
-      for (int kk = 1; kk < maxReactants; ++kk){
+      dydt[ nuk(i,0) ] -= static_cast<double>(nu(i,0)) * rxnRateLaw[i];
+      for (int kk = 1; kk < maxReactants; ++kk) {
          const int k = nuk(i,kk);
          if (k == SparseKinetics_invalidIndex) break;
-         //if (k != SparseKinetics_invalidIndex)
-            dydt[k] -= nu(i,kk) * rxnRateLaw[i];
+            dydt[k] -= static_cast<double>(nu(i,kk)) * rxnRateLaw[i];
       }
 
       // Products ...
-      dydt[ nuk(i,maxReactants) ] += nu(i,maxReactants) * rxnRateLaw[i];
-      for (int kk = maxReactants+1; kk < maxSpecies; ++kk){
+      dydt[ nuk(i,maxReactants) ] += static_cast<double>(nu(i,maxReactants)) * rxnRateLaw[i];
+      for (int kk = maxReactants+1; kk < maxSpecies; ++kk) {
          const int k = nuk(i,kk);
          if (k == SparseKinetics_invalidIndex) break;
-         //if (k != SparseKinetics_invalidIndex)
-            dydt[k] += nu(i,kk) * rxnRateLaw[i];
+            dydt[k] += static_cast<double>(nu(i,kk)) * rxnRateLaw[i];
       }
    }
 
@@ -1048,6 +1006,8 @@ int FixRxKokkos<DeviceType>::rhs_sparse(double t, const double *y, double *dydt,
 
 template <typename DeviceType>
   template <typename VectorType, typename UserDataType>
+// NOLINTNEXTLINE
+KOKKOS_INLINE_FUNCTION
 int FixRxKokkos<DeviceType>::k_rhs(double t, const VectorType& y, VectorType& dydt, UserDataType& userData) const
 {
   // Use the sparse format instead.
@@ -1061,35 +1021,32 @@ int FixRxKokkos<DeviceType>::k_rhs(double t, const VectorType& y, VectorType& dy
 
 template <typename DeviceType>
   template <typename VectorType, typename UserDataType>
-int FixRxKokkos<DeviceType>::k_rhs_dense(double t, const VectorType& y, VectorType& dydt, UserDataType& userData) const
+// NOLINTNEXTLINE
+KOKKOS_INLINE_FUNCTION
+int FixRxKokkos<DeviceType>::k_rhs_dense(double /*t*/, const VectorType& y, VectorType& dydt, UserDataType& userData) const
 {
   #define rxnRateLaw (userData.rxnRateLaw)
   #define kFor       (userData.kFor      )
 
-  //const double VDPD = domain->xprd * domain->yprd * domain->zprd / atom->natoms;
-  //const int nspecies = atom->nspecies_dpd;
-
-  for(int ispecies=0; ispecies<nspecies; ispecies++)
+  for (int ispecies=0; ispecies<nspecies; ispecies++)
     dydt[ispecies] = 0.0;
 
   // Construct the reaction rate laws
-  for(int jrxn=0; jrxn<nreactions; jrxn++){
-    double rxnRateLawForward = kFor[jrxn];
+  for (int jrxn=0; jrxn<nreactions; jrxn++) {
+    double rxnRateLawForward = static_cast<double>(kFor[jrxn]);
 
-    for(int ispecies=0; ispecies<nspecies; ispecies++){
-      const double concentration = y[ispecies]/VDPD;
-      rxnRateLawForward *= pow( concentration, d_kineticsData.stoichReactants(jrxn,ispecies) );
-      //rxnRateLawForward *= pow(concentration,stoichReactants[jrxn][ispecies]);
+    for (int ispecies=0; ispecies<nspecies; ispecies++) {
+      const double concentration = static_cast<double>(y[ispecies])/VDPD;
+      rxnRateLawForward *= pow( concentration, static_cast<double>(d_kineticsData.stoichReactants(jrxn,ispecies)) );
     }
-    rxnRateLaw[jrxn] = rxnRateLawForward;
+    rxnRateLaw[jrxn] = static_cast<KK_FLOAT>(rxnRateLawForward);
   }
 
   // Construct the reaction rates for each species
-  for(int ispecies=0; ispecies<nspecies; ispecies++)
-    for(int jrxn=0; jrxn<nreactions; jrxn++)
+  for (int ispecies=0; ispecies<nspecies; ispecies++)
+    for (int jrxn=0; jrxn<nreactions; jrxn++)
     {
-      dydt[ispecies] += d_kineticsData.stoich(jrxn,ispecies) *VDPD*rxnRateLaw[jrxn];
-      //dydt[ispecies] += stoich[jrxn][ispecies]*VDPD*rxnRateLaw[jrxn];
+      dydt[ispecies] += static_cast<KK_FLOAT>(static_cast<double>(d_kineticsData.stoich(jrxn,ispecies)) *VDPD*static_cast<double>(rxnRateLaw[jrxn]));
     }
 
   #undef rxnRateLaw
@@ -1102,10 +1059,12 @@ int FixRxKokkos<DeviceType>::k_rhs_dense(double t, const VectorType& y, VectorTy
 
 template <typename DeviceType>
   template <typename VectorType, typename UserDataType>
-int FixRxKokkos<DeviceType>::k_rhs_sparse(double t, const VectorType& y, VectorType& dydt, UserDataType& userData) const
+// NOLINTNEXTLINE
+KOKKOS_INLINE_FUNCTION
+int FixRxKokkos<DeviceType>::k_rhs_sparse(double /*t*/, const VectorType& y, VectorType& dydt, UserDataType& userData) const
 {
    #define kFor         (userData.kFor)
-   #define kRev         (NULL)
+   #define kRev         (nullptr)
    #define rxnRateLaw   (userData.rxnRateLaw)
    #define conc         (dydt)
    #define maxReactants (this->sparseKinetics_maxReactants)
@@ -1117,31 +1076,29 @@ int FixRxKokkos<DeviceType>::k_rhs_sparse(double t, const VectorType& y, VectorT
                              && this->d_kineticsData.isIntegral(idx) )
 
    for (int k = 0; k < nspecies; ++k)
-      conc[k] = y[k] / VDPD;
+      conc[k] = static_cast<KK_FLOAT>(static_cast<double>(y[k]) / VDPD);
 
    // Construct the reaction rate laws
    for (int i = 0; i < nreactions; ++i)
    {
       double rxnRateLawForward;
-      if (isIntegral(i)){
-         rxnRateLawForward = kFor[i] * powint( conc[ nuk(i,0) ], inu(i,0) );
-         for (int kk = 1; kk < maxReactants; ++kk){
+      if (isIntegral(i)) {
+         rxnRateLawForward = static_cast<double>(kFor[i] * powint( conc[ nuk(i,0) ], inu(i,0) ));
+         for (int kk = 1; kk < maxReactants; ++kk) {
             const int k = nuk(i,kk);
             if (k == SparseKinetics_invalidIndex) break;
-            //if (k != SparseKinetics_invalidIndex)
-               rxnRateLawForward *= powint( conc[k], inu(i,kk) );
+               rxnRateLawForward *= static_cast<double>(powint( conc[k], inu(i,kk) ));
          }
       } else {
-         rxnRateLawForward = kFor[i] * pow( conc[ nuk(i,0) ], nu(i,0) );
-         for (int kk = 1; kk < maxReactants; ++kk){
+         rxnRateLawForward = static_cast<double>(kFor[i] * Kokkos::pow( conc[ nuk(i,0) ], nu(i,0) ));
+         for (int kk = 1; kk < maxReactants; ++kk) {
             const int k = nuk(i,kk);
             if (k == SparseKinetics_invalidIndex) break;
-            //if (k != SparseKinetics_invalidIndex)
-               rxnRateLawForward *= pow( conc[k], nu(i,kk) );
+               rxnRateLawForward *= static_cast<double>(Kokkos::pow( conc[k], nu(i,kk) ));
          }
       }
 
-      rxnRateLaw[i] = rxnRateLawForward;
+      rxnRateLaw[i] = static_cast<KK_FLOAT>(rxnRateLawForward);
    }
 
    // Construct the reaction rates for each species from the
@@ -1149,29 +1106,27 @@ int FixRxKokkos<DeviceType>::k_rhs_sparse(double t, const VectorType& y, VectorT
    for (int k = 0; k < nspecies; ++k)
       dydt[k] = 0.0;
 
-   for (int i = 0; i < nreactions; ++i){
+   for (int i = 0; i < nreactions; ++i) {
       // Reactants ...
       dydt[ nuk(i,0) ] -= nu(i,0) * rxnRateLaw[i];
-      for (int kk = 1; kk < maxReactants; ++kk){
+      for (int kk = 1; kk < maxReactants; ++kk) {
          const int k = nuk(i,kk);
          if (k == SparseKinetics_invalidIndex) break;
-         //if (k != SparseKinetics_invalidIndex)
             dydt[k] -= nu(i,kk) * rxnRateLaw[i];
       }
 
       // Products ...
       dydt[ nuk(i,maxReactants) ] += nu(i,maxReactants) * rxnRateLaw[i];
-      for (int kk = maxReactants+1; kk < maxSpecies; ++kk){
+      for (int kk = maxReactants+1; kk < maxSpecies; ++kk) {
          const int k = nuk(i,kk);
          if (k == SparseKinetics_invalidIndex) break;
-         //if (k != SparseKinetics_invalidIndex)
             dydt[k] += nu(i,kk) * rxnRateLaw[i];
       }
    }
 
    // Add in the volume factor to convert to the proper units.
    for (int k = 0; k < nspecies; ++k)
-      dydt[k] *= VDPD;
+      dydt[k] = static_cast<KK_FLOAT>(static_cast<double>(dydt[k]) * VDPD);
 
    #undef kFor
    #undef kRev
@@ -1183,66 +1138,24 @@ int FixRxKokkos<DeviceType>::k_rhs_sparse(double t, const VectorType& y, VectorT
    #undef nu
    #undef inu
    #undef isIntegral
-   //#undef invalidIndex
 
    return 0;
 }
 
 /* ---------------------------------------------------------------------- */
 
-/*template <typename DeviceType>
-  template <typename SolverType>
-    KOKKOS_INLINE_FUNCTION
-void FixRxKokkos<DeviceType>::operator()(SolverType, const int &i) const
-{
-  if (atom->mask[i] & groupbit)
-  {
-    double *rwork = new double[8*nspecies];
-
-    UserRHSData userData;
-    userData.kFor = new double[nreactions];
-    userData.rxnRateLaw = new double[nreactions];
-
-    int ode_counter[4] = { 0 };
-
-    const double theta = (localTempFlag) ? dpdThetaLocal[i] : atom->dpdTheta[i];
-
-    //Compute the reaction rate constants
-    for (int irxn = 0; irxn < nreactions; irxn++)
-    {
-      if (SolverType::setToZero)
-        userData.kFor[irxn] = 0.0;
-      else
-        userData.kFor[irxn] = Arr[irxn]*pow(theta,nArr[irxn])*exp(-Ea[irxn]/force->boltz/theta);
-    }
-
-    if (odeIntegrationFlag == ODE_LAMMPS_RK4)
-      rk4(i, rwork, &userData);
-    else if (odeIntegrationFlag == ODE_LAMMPS_RKF45)
-      rkf45(i, rwork, &userData, ode_counter);
-
-    delete [] rwork;
-    delete [] userData.kFor;
-    delete [] userData.rxnRateLaw;
-  }
-} */
-
-/* ---------------------------------------------------------------------- */
-
 template <typename DeviceType>
-void FixRxKokkos<DeviceType>::create_kinetics_data(void)
+void FixRxKokkos<DeviceType>::create_kinetics_data()
 {
-  //printf("Inside FixRxKokkos::create_kinetics_data\n");
-
-  memoryKK->create_kokkos( d_kineticsData.Arr, h_kineticsData.Arr, nreactions, "KineticsType::Arr");
-  memoryKK->create_kokkos( d_kineticsData.nArr, h_kineticsData.nArr, nreactions, "KineticsType::nArr");
-  memoryKK->create_kokkos( d_kineticsData.Ea, h_kineticsData.Ea, nreactions, "KineticsType::Ea");
+  memoryKK->create_kokkos(d_kineticsData.Arr, h_kineticsData.Arr, nreactions, "KineticsType::Arr");
+  memoryKK->create_kokkos(d_kineticsData.nArr, h_kineticsData.nArr, nreactions, "KineticsType::nArr");
+  memoryKK->create_kokkos(d_kineticsData.Ea, h_kineticsData.Ea, nreactions, "KineticsType::Ea");
 
   for (int i = 0; i < nreactions; ++i)
   {
-    h_kineticsData.Arr[i]  = Arr[i];
-    h_kineticsData.nArr[i] = nArr[i];
-    h_kineticsData.Ea[i]   = Ea[i];
+    h_kineticsData.Arr[i]  = static_cast<KK_FLOAT>(Arr[i]);
+    h_kineticsData.nArr[i] = static_cast<KK_FLOAT>(nArr[i]);
+    h_kineticsData.Ea[i]   = static_cast<KK_FLOAT>(Ea[i]);
   }
 
   Kokkos::deep_copy( d_kineticsData.Arr, h_kineticsData.Arr );
@@ -1252,13 +1165,13 @@ void FixRxKokkos<DeviceType>::create_kinetics_data(void)
   if (useSparseKinetics)
   {
 
-    memoryKK->create_kokkos( d_kineticsData.nu , h_kineticsData.nu , nreactions, sparseKinetics_maxSpecies, "KineticsType::nu");
-    memoryKK->create_kokkos( d_kineticsData.nuk, h_kineticsData.nuk, nreactions, sparseKinetics_maxSpecies, "KineticsType::nuk");
+    memoryKK->create_kokkos(d_kineticsData.nu , h_kineticsData.nu , nreactions, sparseKinetics_maxSpecies, "KineticsType::nu");
+    memoryKK->create_kokkos(d_kineticsData.nuk, h_kineticsData.nuk, nreactions, sparseKinetics_maxSpecies, "KineticsType::nuk");
 
     for (int i = 0; i < nreactions; ++i)
       for (int k = 0; k < sparseKinetics_maxSpecies; ++k)
       {
-        h_kineticsData.nu (i,k) = sparseKinetics_nu [i][k];
+        h_kineticsData.nu (i,k) = static_cast<KK_FLOAT>(sparseKinetics_nu [i][k]);
         h_kineticsData.nuk(i,k) = sparseKinetics_nuk[i][k];
       }
 
@@ -1267,8 +1180,8 @@ void FixRxKokkos<DeviceType>::create_kinetics_data(void)
 
     if (SparseKinetics_enableIntegralReactions)
     {
-      memoryKK->create_kokkos( d_kineticsData.inu, h_kineticsData.inu, nreactions, sparseKinetics_maxSpecies, "KineticsType::inu");
-      memoryKK->create_kokkos( d_kineticsData.isIntegral, h_kineticsData.isIntegral, nreactions, "KineticsType::isIntegral");
+      memoryKK->create_kokkos(d_kineticsData.inu, h_kineticsData.inu, nreactions, sparseKinetics_maxSpecies, "KineticsType::inu");
+      memoryKK->create_kokkos(d_kineticsData.isIntegral, h_kineticsData.isIntegral, nreactions, "KineticsType::isIntegral");
 
       for (int i = 0; i < nreactions; ++i)
       {
@@ -1287,16 +1200,16 @@ void FixRxKokkos<DeviceType>::create_kinetics_data(void)
   //{
 
     // Dense option
-    memoryKK->create_kokkos( d_kineticsData.stoich, h_kineticsData.stoich, nreactions, nspecies, "KineticsType::stoich");
-    memoryKK->create_kokkos( d_kineticsData.stoichReactants, h_kineticsData.stoichReactants, nreactions, nspecies, "KineticsType::stoichReactants");
-    memoryKK->create_kokkos( d_kineticsData.stoichProducts, h_kineticsData.stoichProducts, nreactions, nspecies, "KineticsType::stoichProducts");
+    memoryKK->create_kokkos(d_kineticsData.stoich, h_kineticsData.stoich, nreactions, nspecies, "KineticsType::stoich");
+    memoryKK->create_kokkos(d_kineticsData.stoichReactants, h_kineticsData.stoichReactants, nreactions, nspecies, "KineticsType::stoichReactants");
+    memoryKK->create_kokkos(d_kineticsData.stoichProducts, h_kineticsData.stoichProducts, nreactions, nspecies, "KineticsType::stoichProducts");
 
     for (int i = 0; i < nreactions; ++i)
       for (int k = 0; k < nspecies; ++k)
       {
-        h_kineticsData.stoich(i,k) = stoich[i][k];
-        h_kineticsData.stoichReactants(i,k) = stoichReactants[i][k];
-        h_kineticsData.stoichProducts(i,k) = stoichProducts[i][k];
+        h_kineticsData.stoich(i,k) = static_cast<KK_FLOAT>(stoich[i][k]);
+        h_kineticsData.stoichReactants(i,k) = static_cast<KK_FLOAT>(stoichReactants[i][k]);
+        h_kineticsData.stoichProducts(i,k) = static_cast<KK_FLOAT>(stoichProducts[i][k]);
       }
 
     Kokkos::deep_copy( d_kineticsData.stoich, h_kineticsData.stoich );
@@ -1313,8 +1226,6 @@ void FixRxKokkos<DeviceType>::create_kinetics_data(void)
 template <typename DeviceType>
 void FixRxKokkos<DeviceType>::setup_pre_force(int vflag)
 {
-  //printf("Inside FixRxKokkos<DeviceType>::setup_pre_force restartFlag= %d\n", my_restartFlag);
-
   if (my_restartFlag)
     my_restartFlag = 0;
   else
@@ -1326,7 +1237,7 @@ void FixRxKokkos<DeviceType>::setup_pre_force(int vflag)
 template <typename DeviceType>
 void FixRxKokkos<DeviceType>::pre_force(int vflag)
 {
-  //printf("Inside FixRxKokkos<DeviceType>::pre_force localTempFlag= %d\n", localTempFlag);
+  if (skipChemistry) return;
 
   this->solve_reactions( vflag, true );
 }
@@ -1334,6 +1245,7 @@ void FixRxKokkos<DeviceType>::pre_force(int vflag)
 /* ---------------------------------------------------------------------- */
 
 template <typename DeviceType>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
 void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_zeroCounterViews, const int& i) const
 {
@@ -1345,13 +1257,14 @@ void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_zeroCounterViews, const
 
 template <typename DeviceType>
   template <bool ZERO_RATES>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
 void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_solveSystems<ZERO_RATES>, const int& i, CounterType& counter) const
 {
   if (d_mask(i) & groupbit)
   {
-    StridedArrayType<double,1> y( d_scratchSpace.data() + scratchSpaceSize * i );
-    StridedArrayType<double,1> rwork( &y[nspecies] );
+    StridedArrayType<KK_FLOAT,1> y( d_scratchSpace.data() + scratchSpaceSize * i );
+    StridedArrayType<KK_FLOAT,1> rwork( &y[nspecies] );
 
     UserRHSDataKokkos<1> userData;
     userData.kFor.m_data = &( rwork[7*nspecies] );
@@ -1359,7 +1272,7 @@ void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_solveSystems<ZERO_RATES
 
     CounterType counter_i;
 
-    const double theta = (localTempFlag) ? d_dpdThetaLocal(i) : d_dpdTheta(i);
+    const double theta = (localTempFlag) ? static_cast<double>(d_dpdThetaLocal(i)) : static_cast<double>(d_dpdTheta(i));
 
     //Compute the reaction rate constants
     for (int irxn = 0; irxn < nreactions; irxn++)
@@ -1368,18 +1281,21 @@ void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_solveSystems<ZERO_RATES
         userData.kFor[irxn] = 0.0;
       else
       {
-        userData.kFor[irxn] = d_kineticsData.Arr(irxn) *
-                               pow(theta, d_kineticsData.nArr(irxn)) *
-                               exp(-d_kineticsData.Ea(irxn) / boltz / theta);
+        userData.kFor[irxn] = static_cast<KK_FLOAT>(static_cast<double>(d_kineticsData.Arr(irxn)) *
+                               pow(theta, static_cast<double>(d_kineticsData.nArr(irxn))) *
+                               exp(-static_cast<double>(d_kineticsData.Ea(irxn)) / boltz / theta));
       }
     }
 
     // Update ConcOld and initialize the ODE solution vector y[].
     for (int ispecies = 0; ispecies < nspecies; ispecies++)
     {
-      const double tmp = d_dvector(ispecies, i);
-      d_dvector(ispecies+nspecies, i) = tmp;
-      y[ispecies] = tmp;
+      const auto atom_ind = d_species_ind_to_atom_prop_ind(ispecies);
+      const auto atom_ind_old = d_species_ind_to_atom_prop_ind_old(ispecies);
+
+      const double tmp = static_cast<double>(d_dvector(atom_ind, i));
+      d_dvector(atom_ind_old, i) = static_cast<KK_FLOAT>(tmp);
+      y[ispecies] = static_cast<KK_FLOAT>(tmp);
     }
 
     // Solver the ODE system.
@@ -1401,16 +1317,17 @@ void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_solveSystems<ZERO_RATES
     // Store the solution back in dvector.
     for (int ispecies = 0; ispecies < nspecies; ispecies++)
     {
-      if (y[ispecies] < -1.0e-10)
+      if (y[ispecies] < static_cast<KK_FLOAT>(-1.0e-10))
       {
         //error->one(FLERR,"Computed concentration in RK solver is < -1.0e-10");
         k_error_flag.template view<DeviceType>()() = 2;
         // This should be an atomic update.
       }
-      else if (y[ispecies] < MY_EPSILON)
+      else if (y[ispecies] < static_cast<KK_FLOAT>(MY_EPSILON))
         y[ispecies] = 0.0;
 
-      d_dvector(ispecies,i) = y[ispecies];
+      const auto atom_ind = d_species_ind_to_atom_prop_ind(ispecies);
+      d_dvector(atom_ind,i) = y[ispecies];
     }
 
     // Update the iteration statistics counter. Is this unique for each iteration?
@@ -1422,67 +1339,65 @@ void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_solveSystems<ZERO_RATES
 /* ---------------------------------------------------------------------- */
 
 template <typename DeviceType>
-void FixRxKokkos<DeviceType>::solve_reactions(const int vflag, const bool isPreForce)
+void FixRxKokkos<DeviceType>::solve_reactions(const int /*vflag*/, const bool isPreForce)
 {
-  //printf("Inside FixRxKokkos<DeviceType>::solve_reactions localTempFlag= %d isPreForce= %s\n", localTempFlag, isPreForce ? "True" : "false");
-
   copymode = 1;
 
   if (update_kinetics_data)
     create_kinetics_data();
 
-  TimerType timer_start = getTimeStamp();
-
-  //const int nlocal = atom->nlocal;
   this->nlocal = atom->nlocal;
   const int nghost = atom->nghost;
   const int newton_pair = force->newton_pair;
 
   // Set the forward rates to zero if acting as setup_pre_force.
-  const bool setRatesToZero = (isPreForce == false);
+  const bool setRatesToZero = (!isPreForce);
 
   if (localTempFlag)
   {
     const int count = nlocal + (newton_pair ? nghost : 0);
 
-    if (count > k_dpdThetaLocal.template view<DeviceType>().extent(0)) {
+    if (count > (int) k_dpdThetaLocal.template view<DeviceType>().extent(0)) {
       memoryKK->destroy_kokkos (k_dpdThetaLocal, dpdThetaLocal);
-      memoryKK->create_kokkos (k_dpdThetaLocal, dpdThetaLocal, count, "FixRxKokkos::dpdThetaLocal");
+      memoryKK->create_kokkos(k_dpdThetaLocal, dpdThetaLocal, count, "FixRxKokkos::dpdThetaLocal");
       this->d_dpdThetaLocal = k_dpdThetaLocal.template view<DeviceType>();
-      this->h_dpdThetaLocal = k_dpdThetaLocal.h_view;
+      this->h_dpdThetaLocal = k_dpdThetaLocal.view_host();
     }
 
     const int neighflag = lmp->kokkos->neighflag;
 
-#define _template_switch(_wtflag, _localTempFlag) { \
-       if (neighflag == HALF) \
-          if (newton_pair) \
-             computeLocalTemperature<_wtflag, _localTempFlag, true , HALF> (); \
-          else \
-             computeLocalTemperature<_wtflag, _localTempFlag, false, HALF> (); \
-       else if (neighflag == HALFTHREAD) \
-          if (newton_pair) \
-             computeLocalTemperature<_wtflag, _localTempFlag, true , HALFTHREAD> (); \
-          else \
-             computeLocalTemperature<_wtflag, _localTempFlag, false, HALFTHREAD> (); \
-       else if (neighflag == FULL) \
-          if (newton_pair) \
-             computeLocalTemperature<_wtflag, _localTempFlag, true , FULL> (); \
-          else \
-             computeLocalTemperature<_wtflag, _localTempFlag, false, FULL> (); \
+#define _template_switch(_wtflag, _localTempFlag) {                               \
+      if (neighflag == HALF) {                                                    \
+        if (newton_pair) {                                                        \
+          computeLocalTemperatureKokkos<_wtflag, _localTempFlag, true , HALF> ();       \
+        } else {                                                                  \
+          computeLocalTemperatureKokkos<_wtflag, _localTempFlag, false, HALF> ();       \
+        }                                                                         \
+      } else if (neighflag == HALFTHREAD) {                                       \
+        if (newton_pair) {                                                        \
+          computeLocalTemperatureKokkos<_wtflag, _localTempFlag, true , HALFTHREAD> (); \
+        } else {                                                                  \
+          computeLocalTemperatureKokkos<_wtflag, _localTempFlag, false, HALFTHREAD> (); \
+        }                                                                         \
+      } else if (neighflag == FULL) {                                             \
+        if (newton_pair)  {                                                       \
+          computeLocalTemperatureKokkos<_wtflag, _localTempFlag, true , FULL> ();       \
+        } else {                                                                  \
+          computeLocalTemperatureKokkos<_wtflag, _localTempFlag, false, FULL> ();       \
+        }                                                                         \
+      }                                                                           \
     }
 
     // Are there is no other options than wtFlag = (0)LUCY and localTempFlag = NONE : HARMONIC?
     if (localTempFlag == HARMONIC) {
-       _template_switch(LUCY, HARMONIC)
-    }
-    else {
-       _template_switch(LUCY, NONE)
+      _template_switch(LUCY, HARMONIC)
+    } else {
+      _template_switch(LUCY, NONE)
     }
 #undef _template_switch
   }
 
-  TimerType timer_localTemperature = getTimeStamp();
+  double timer_localTemperature = platform::walltime();
 
   // Total counters from the ODE solvers.
   CounterType TotalCounters;
@@ -1491,19 +1406,18 @@ void FixRxKokkos<DeviceType>::solve_reactions(const int vflag, const bool isPreF
   // ...
 
   // Local references to the atomKK objects.
-  //typename ArrayTypes<DeviceType>::t_efloat_1d d_dpdTheta = atomKK->k_dpdTheta.view<DeviceType>();
-  //typename ArrayTypes<DeviceType>::t_float_2d  d_dvector  = atomKK->k_dvector.view<DeviceType>();
-  //typename ArrayTypes<DeviceType>::t_int_1d    d_mask     = atomKK->k_mask.view<DeviceType>();
   this->d_dpdTheta = atomKK->k_dpdTheta.view<DeviceType>();
   this->d_dvector  = atomKK->k_dvector.view<DeviceType>();
   this->d_mask     = atomKK->k_mask.view<DeviceType>();
+  this->d_species_ind_to_atom_prop_ind =
+    k_species_ind_to_atom_prop_ind.view<DeviceType>();
+  this->d_species_ind_to_atom_prop_ind_old =
+    k_species_ind_to_atom_prop_ind_old.view<DeviceType>();
 
   // Get up-to-date data.
   atomKK->sync( execution_space, MASK_MASK | DVECTOR_MASK | DPDTHETA_MASK );
 
   // Set some constants outside of the parallel_for
-  //const double boltz = force->boltz;
-  //const double t_stop = update->dt; // DPD time-step and integration length.
   this->boltz = force->boltz;
   this->t_stop = update->dt; // DPD time-step and integration length.
 
@@ -1512,180 +1426,63 @@ void FixRxKokkos<DeviceType>::solve_reactions(const int vflag, const bool isPreF
 
   if (odeIntegrationFlag == ODE_LAMMPS_RKF45 && diagnosticFrequency == 1)
   {
-    memoryKK->create_kokkos (k_diagnosticCounterPerODEnSteps, diagnosticCounterPerODEnSteps, nlocal, "FixRxKokkos::diagnosticCounterPerODEnSteps");
-    memoryKK->create_kokkos (k_diagnosticCounterPerODEnFuncs, diagnosticCounterPerODEnFuncs, nlocal, "FixRxKokkos::diagnosticCounterPerODEnFuncs");
+    memoryKK->create_kokkos(k_diagnosticCounterPerODEnSteps, diagnosticCounterPerODEnSteps, nlocal, "FixRxKokkos::diagnosticCounterPerODEnSteps");
+    memoryKK->create_kokkos(k_diagnosticCounterPerODEnFuncs, diagnosticCounterPerODEnFuncs, nlocal, "FixRxKokkos::diagnosticCounterPerODEnFuncs");
 
     d_diagnosticCounterPerODEnSteps = k_diagnosticCounterPerODEnSteps.template view<DeviceType>();
     d_diagnosticCounterPerODEnFuncs = k_diagnosticCounterPerODEnFuncs.template view<DeviceType>();
 
     Kokkos::parallel_for ( Kokkos::RangePolicy<DeviceType, Tag_FixRxKokkos_zeroCounterViews>(0,nlocal), *this);
-    //Kokkos::parallel_for ( nlocal,
-    //      LAMMPS_LAMBDA(const int i)
-    //      {
-    //         d_diagnosticCounterPerODEnSteps(i) = 0;
-    //         d_diagnosticCounterPerODEnFuncs(i) = 0;
-    //      }
-    //   );
   }
 
   // Error flag for any failures.
   //DAT::tdual_int_scalar k_error_flag("pair:error_flag");
 
   // Initialize and sync the device flag.
-  k_error_flag.h_view() = 0;
-  k_error_flag.template modify<LMPHostType>();
+  k_error_flag.view_host()() = 0;
+  k_error_flag.modify_host();
   k_error_flag.template sync<DeviceType>();
 
   // Create scratch array space.
-  //const size_t scratchSpaceSize = (8*nspecies + 2*nreactions);
   this->scratchSpaceSize = (8*nspecies + 2*nreactions);
-  //double *scratchSpace = new double[ scratchSpaceSize * nlocal ];
 
-  //typename ArrayTypes<DeviceType>::t_double_1d d_scratchSpace("d_scratchSpace", scratchSpaceSize * nlocal);
   if (nlocal*scratchSpaceSize > d_scratchSpace.extent(0)) {
-    memoryKK->destroy_kokkos (d_scratchSpace);
-    memoryKK->create_kokkos (d_scratchSpace, nlocal*scratchSpaceSize, "FixRxKokkos::d_scratchSpace");
+    d_scratchSpace = typename AT::t_kkfloat_1d();
+    d_scratchSpace = typename AT::t_kkfloat_1d("FixRxKokkos::d_scratchSpace", nlocal*scratchSpaceSize);
   }
 
-#if 0
-  Kokkos::parallel_reduce( nlocal, LAMMPS_LAMBDA(int i, CounterType &counter)
-    {
-      if (d_mask(i) & groupbit)
-      {
-        //double *y = new double[8*nspecies];
-        //double *rwork = y + nspecies;
-
-        //StridedArrayType<double,1> _y( y );
-        //StridedArrayType<double,1> _rwork( rwork );
-
-        StridedArrayType<double,1> y( d_scratchSpace.data() + scratchSpaceSize * i );
-        StridedArrayType<double,1> rwork( &y[nspecies] );
-
-        //UserRHSData userData;
-        //userData.kFor = new double[nreactions];
-        //userData.rxnRateLaw = new double[nreactions];
-
-        //UserRHSDataKokkos<1> userDataKokkos;
-        //userDataKokkos.kFor.m_data = userData.kFor;
-        //userDataKokkos.rxnRateLaw.m_data = userData.rxnRateLaw;
-
-        UserRHSDataKokkos<1> userData;
-        userData.kFor.m_data = &( rwork[7*nspecies] );
-        userData.rxnRateLaw.m_data = &( userData.kFor[ nreactions ] );
-
-        CounterType counter_i;
-
-        const double theta = (localTempFlag) ? d_dpdThetaLocal(i) : d_dpdTheta(i);
-
-        //Compute the reaction rate constants
-        for (int irxn = 0; irxn < nreactions; irxn++)
-        {
-          if (setRatesToZero)
-            userData.kFor[irxn] = 0.0;
-          else
-          {
-            userData.kFor[irxn] = d_kineticsData.Arr(irxn) *
-                                   pow(theta, d_kineticsData.nArr(irxn)) *
-                                   exp(-d_kineticsData.Ea(irxn) / boltz / theta);
-          }
-        }
-
-        // Update ConcOld and initialize the ODE solution vector y[].
-        for (int ispecies = 0; ispecies < nspecies; ispecies++)
-        {
-          const double tmp = d_dvector(ispecies, i);
-          d_dvector(ispecies+nspecies, i) = tmp;
-          y[ispecies] = tmp;
-        }
-
-        // Solver the ODE system.
-        if (odeIntegrationFlag == ODE_LAMMPS_RK4)
-        {
-          k_rk4(t_stop, y, rwork, userData);
-        }
-        else if (odeIntegrationFlag == ODE_LAMMPS_RKF45)
-        {
-          k_rkf45(nspecies, t_stop, y, rwork, userData, counter_i);
-
-          if (diagnosticFrequency == 1)
-          {
-            d_diagnosticCounterPerODEnSteps(i) = counter_i.nSteps;
-            d_diagnosticCounterPerODEnFuncs(i) = counter_i.nFuncs;
-          }
-        }
-
-        // Store the solution back in dvector.
-        for (int ispecies = 0; ispecies < nspecies; ispecies++)
-        {
-          if (y[ispecies] < -1.0e-10)
-          {
-            //error->one(FLERR,"Computed concentration in RK solver is < -1.0e-10");
-            k_error_flag.template view<DeviceType>()() = 2;
-            // This should be an atomic update.
-          }
-          else if (y[ispecies] < MY_EPSILON)
-            y[ispecies] = 0.0;
-
-          d_dvector(ispecies,i) = y[ispecies];
-        }
-
-        //delete [] y;
-        //delete [] userData.kFor;
-        //delete [] userData.rxnRateLaw;
-
-        // Update the iteration statistics counter. Is this unique for each iteration?
-        counter += counter_i;
-
-      } // if
-    } // parallel_for lambda-body
-
-    , TotalCounters // reduction value for all iterations.
-  );
-#else
   if (setRatesToZero)
     Kokkos::parallel_reduce( Kokkos::RangePolicy<DeviceType, Tag_FixRxKokkos_solveSystems<true > >(0,nlocal), *this, TotalCounters);
   else
     Kokkos::parallel_reduce( Kokkos::RangePolicy<DeviceType, Tag_FixRxKokkos_solveSystems<false> >(0,nlocal), *this, TotalCounters);
-#endif
 
-  TimerType timer_ODE = getTimeStamp();
+  double time_ODE =  platform::walltime() - timer_localTemperature;
 
   // Check the error flag for any failures.
   k_error_flag.template modify<DeviceType>();
-  k_error_flag.template sync<LMPHostType>();
-  if (k_error_flag.h_view() == 2)
+  k_error_flag.sync_host();
+  if (k_error_flag.view_host()() == 2)
     error->one(FLERR,"Computed concentration in RK solver is < -1.0e-10");
 
   // Signal that dvector has been modified on this execution space.
   atomKK->modified( execution_space, DVECTOR_MASK );
 
   // Communicate the updated species data to all nodes
-  atomKK->sync ( Host, DVECTOR_MASK );
+  atomKK->sync(Host, DVECTOR_MASK);
 
-  comm->forward_comm_fix(this);
+  comm->forward_comm(this);
 
-  atomKK->modified ( Host, DVECTOR_MASK );
+  atomKK->modified(Host, DVECTOR_MASK);
 
-  TimerType timer_stop = getTimeStamp();
-
-  double time_ODE = getElapsedTime(timer_localTemperature, timer_ODE);
-
-  //printf("me= %d kokkos total= %g temp= %g ode= %g comm= %g nlocal= %d nfc= %d %d\n", comm->me,
-  //                       getElapsedTime(timer_start, timer_stop),
-  //                       getElapsedTime(timer_start, timer_localTemperature),
-  //                       getElapsedTime(timer_localTemperature, timer_ODE),
-  //                       getElapsedTime(timer_ODE, timer_stop), nlocal, TotalCounters.nFuncs, TotalCounters.nSteps);
 
   // Warn the user if a failure was detected in the ODE solver.
-  if (TotalCounters.nFails > 0){
-    char sbuf[128];
-    sprintf(sbuf,"in FixRX::pre_force, ODE solver failed for %d atoms.", TotalCounters.nFails);
-    error->warning(FLERR, sbuf);
+  if (TotalCounters.nFails > 0) {
+    error->warning(FLERR, "in FixRX::pre_force, ODE solver failed for {} atoms.",
+                   TotalCounters.nFails);
   }
 
   // Compute and report ODE diagnostics, if requested.
-  if (odeIntegrationFlag == ODE_LAMMPS_RKF45 && diagnosticFrequency != 0)
-  {
+  if (odeIntegrationFlag == ODE_LAMMPS_RKF45 && diagnosticFrequency != 0) {
     // Update the counters.
     diagnosticCounter[StepSum] += TotalCounters.nSteps;
     diagnosticCounter[FuncSum] += TotalCounters.nFuncs;
@@ -1705,9 +1502,9 @@ void FixRxKokkos<DeviceType>::solve_reactions(const int vflag, const bool isPreF
 /* ---------------------------------------------------------------------- */
 
 template <typename DeviceType>
-void FixRxKokkos<DeviceType>::odeDiagnostics(void)
+void FixRxKokkos<DeviceType>::odeDiagnostics()
 {
-  TimerType timer_start = getTimeStamp();
+  double timer_start = platform::walltime();
 
   // Compute:
   // 1) Average # of ODE integrator steps and RHS evaluations per atom globally.
@@ -1720,9 +1517,9 @@ void FixRxKokkos<DeviceType>::odeDiagnostics(void)
   // ... 3-5 are for load balancing diagnostics.
   //
   // To do this, we'll need to
-  // a) Allreduce (sum) the sum of nSteps / nFuncs. Dividing by atom->natoms
+  // a) Allreduce(sum) the sum of nSteps / nFuncs. Dividing by atom->natoms
   //    gives the avg # of steps/funcs per atom globally.
-  // b) Reduce (sum) to root the sum of squares of the differences.
+  // b) Reduce(sum) to root the sum of squares of the differences.
   //    i) Sum_i (steps_i - avg_steps_global)^2
   //   ii) Sum_i (funcs_i - avg_funcs_global)^2
   //  iii) (avg_steps_local - avg_steps_global)^2
@@ -1743,22 +1540,21 @@ void FixRxKokkos<DeviceType>::odeDiagnostics(void)
   double min_per_proc[numCounters];
 
   // Compute counters per dpd time-step.
-  for (int i = 0; i < numCounters; ++i){
+  for (int i = 0; i < numCounters; ++i) {
     my_vals[i] = this->diagnosticCounter[i] / nTimes;
-    //printf("my sum[%d] = %f %d\n", i, my_vals[i], comm->me);
   }
 
-  MPI_Allreduce (my_vals, sums, numCounters, MPI_DOUBLE, MPI_SUM, world);
+  MPI_Allreduce(my_vals, sums, numCounters, MPI_DOUBLE, MPI_SUM, world);
 
-  MPI_Reduce (my_vals, max_per_proc, numCounters, MPI_DOUBLE, MPI_MAX, 0, world);
-  MPI_Reduce (my_vals, min_per_proc, numCounters, MPI_DOUBLE, MPI_MIN, 0, world);
+  MPI_Reduce(my_vals, max_per_proc, numCounters, MPI_DOUBLE, MPI_MAX, 0, world);
+  MPI_Reduce(my_vals, min_per_proc, numCounters, MPI_DOUBLE, MPI_MIN, 0, world);
 
   const double nODEs = sums[numCounters-1];
 
   double avg_per_atom[numCounters], avg_per_proc[numCounters];
 
   // Averages per-ODE and per-proc per time-step.
-  for (int i = 0; i < numCounters; ++i){
+  for (int i = 0; i < numCounters; ++i) {
     avg_per_atom[i] = sums[i] / nODEs;
     avg_per_proc[i] = sums[i] / comm->nprocs;
   }
@@ -1766,7 +1562,7 @@ void FixRxKokkos<DeviceType>::odeDiagnostics(void)
   // Sum up the differences from each task.
   double sum_sq[2*numCounters];
   double my_sum_sq[2*numCounters];
-  for (int i = 0; i < numCounters; ++i){
+  for (int i = 0; i < numCounters; ++i) {
     double diff_i = my_vals[i] - avg_per_proc[i];
     my_sum_sq[i] = diff_i * diff_i;
   }
@@ -1774,30 +1570,26 @@ void FixRxKokkos<DeviceType>::odeDiagnostics(void)
   double max_per_ODE[numCounters], min_per_ODE[numCounters];
 
   // Process the per-ODE RMS of the # of steps/funcs
-  if (diagnosticFrequency == 1)
-  {
-    h_diagnosticCounterPerODEnSteps = k_diagnosticCounterPerODEnSteps.h_view;
-    h_diagnosticCounterPerODEnFuncs = k_diagnosticCounterPerODEnFuncs.h_view;
+  if (diagnosticFrequency == 1) {
+    h_diagnosticCounterPerODEnSteps = k_diagnosticCounterPerODEnSteps.view_host();
+    h_diagnosticCounterPerODEnFuncs = k_diagnosticCounterPerODEnFuncs.view_host();
 
     Kokkos::deep_copy( h_diagnosticCounterPerODEnSteps, d_diagnosticCounterPerODEnSteps );
     Kokkos::deep_copy( h_diagnosticCounterPerODEnFuncs, d_diagnosticCounterPerODEnFuncs );
 
     double my_max[numCounters], my_min[numCounters];
 
-    //const int nlocal = atom->nlocal;
     nlocal = atom->nlocal;
-    HAT::t_int_1d h_mask = atomKK->k_mask.h_view;
+    HAT::t_int_1d h_mask = atomKK->k_mask.view_host();
 
-    for (int i = 0; i < numCounters; ++i)
-    {
+    for (int i = 0; i < numCounters; ++i) {
       my_sum_sq[i+numCounters] = 0;
       my_max[i] = 0;
       my_min[i] = DBL_MAX;
     }
 
     for (int j = 0; j < nlocal; ++j)
-      if (h_mask(j) & groupbit)
-      {
+      if (h_mask(j) & groupbit) {
         int nSteps = h_diagnosticCounterPerODEnSteps(j);
         double diff_nSteps = double( nSteps ) - avg_per_atom[StepSum];
         my_sum_sq[StepSum+numCounters] += diff_nSteps*diff_nSteps;
@@ -1815,83 +1607,64 @@ void FixRxKokkos<DeviceType>::odeDiagnostics(void)
     memoryKK->destroy_kokkos( k_diagnosticCounterPerODEnSteps, diagnosticCounterPerODEnSteps );
     memoryKK->destroy_kokkos( k_diagnosticCounterPerODEnFuncs, diagnosticCounterPerODEnFuncs );
 
-    MPI_Reduce (my_sum_sq, sum_sq, 2*numCounters, MPI_DOUBLE, MPI_SUM, 0, world);
+    MPI_Reduce(my_sum_sq, sum_sq, 2*numCounters, MPI_DOUBLE, MPI_SUM, 0, world);
 
-    MPI_Reduce (my_max, max_per_ODE, numCounters, MPI_DOUBLE, MPI_MAX, 0, world);
-    MPI_Reduce (my_min, min_per_ODE, numCounters, MPI_DOUBLE, MPI_MIN, 0, world);
+    MPI_Reduce(my_max, max_per_ODE, numCounters, MPI_DOUBLE, MPI_MAX, 0, world);
+    MPI_Reduce(my_min, min_per_ODE, numCounters, MPI_DOUBLE, MPI_MIN, 0, world);
   }
   else
-    MPI_Reduce (my_sum_sq, sum_sq, numCounters, MPI_DOUBLE, MPI_SUM, 0, world);
+    MPI_Reduce(my_sum_sq, sum_sq, numCounters, MPI_DOUBLE, MPI_SUM, 0, world);
 
-  TimerType timer_stop = getTimeStamp();
-  double time_local = getElapsedTime( timer_start, timer_stop );
+  double time_local = platform::walltime() - timer_start;
 
-  if (comm->me == 0){
-    char smesg[128];
-
-#define print_mesg(smesg) {\
-    if (screen)  fprintf(screen,"%s\n", smesg); \
-    if (logfile) fprintf(logfile,"%s\n", smesg); }
-
-    sprintf(smesg, "FixRX::ODE Diagnostics:  # of iters  |# of rhs evals| run-time (sec) | # atoms");
-    print_mesg(smesg);
-
-    sprintf(smesg, "         AVG per ODE  : %-12.5g | %-12.5g | %-12.5g", avg_per_atom[0], avg_per_atom[1], avg_per_atom[2]);
-    print_mesg(smesg);
+  if (comm->me == 0) {
+    utils::logmesg(lmp,"FixRX::ODE Diagnostics:  # of iters  |# of rhs evals| run-time (sec) | # atoms\n");
+    utils::logmesg(lmp,"         AVG per ODE  : {:>12.5g} | {:>12.5g} | {:>12.5g}\n",
+                   avg_per_atom[0], avg_per_atom[1], avg_per_atom[2]);
 
     // only valid for single time-step!
-    if (diagnosticFrequency == 1){
+    if (diagnosticFrequency == 1) {
       double rms_per_ODE[numCounters];
       for (int i = 0; i < numCounters; ++i)
         rms_per_ODE[i] = sqrt( sum_sq[i+numCounters] / nODEs );
 
-      sprintf(smesg, "         RMS per ODE  : %-12.5g | %-12.5g ", rms_per_ODE[0], rms_per_ODE[1]);
-      print_mesg(smesg);
-
-      sprintf(smesg, "         MAX per ODE  : %-12.5g | %-12.5g ", max_per_ODE[0], max_per_ODE[1]);
-      print_mesg(smesg);
-
-      sprintf(smesg, "         MIN per ODE  : %-12.5g | %-12.5g ", min_per_ODE[0], min_per_ODE[1]);
-      print_mesg(smesg);
+      utils::logmesg(lmp, "         RMS per ODE  : {:>12.5g} | {:>12.5g}\n",
+                     rms_per_ODE[0], rms_per_ODE[1]);
+      utils::logmesg(lmp, "         MAX per ODE  : {:>12.5g} | {:>12.5g}\n",
+                     max_per_ODE[0], max_per_ODE[1]);
+      utils::logmesg(lmp, "         MIN per ODE  : {:>12.5g} | {:>12.5g}\n",
+                     min_per_ODE[0], min_per_ODE[1]);
     }
 
-    sprintf(smesg, "         AVG per Proc : %-12.5g | %-12.5g | %-12.5g | %-12.5g", avg_per_proc[StepSum], avg_per_proc[FuncSum], avg_per_proc[TimeSum], avg_per_proc[AtomSum]);
-    print_mesg(smesg);
+    utils::logmesg(lmp,"         AVG per Proc : {:>12.5g} | {:>12.5g} | {:>12.5g} | {:>12.5g}\n",
+                   avg_per_proc[StepSum], avg_per_proc[FuncSum], avg_per_proc[TimeSum], avg_per_proc[AtomSum]);
 
-    if (comm->nprocs > 1){
+    if (comm->nprocs > 1) {
       double rms_per_proc[numCounters];
       for (int i = 0; i < numCounters; ++i)
         rms_per_proc[i] = sqrt( sum_sq[i] / comm->nprocs );
 
-      sprintf(smesg, "         RMS per Proc : %-12.5g | %-12.5g | %-12.5g | %-12.5g", rms_per_proc[0], rms_per_proc[1], rms_per_proc[2], rms_per_proc[AtomSum]);
-      print_mesg(smesg);
-
-      sprintf(smesg, "         MAX per Proc : %-12.5g | %-12.5g | %-12.5g | %-12.5g", max_per_proc[0], max_per_proc[1], max_per_proc[2], max_per_proc[AtomSum]);
-      print_mesg(smesg);
-
-      sprintf(smesg, "         MIN per Proc : %-12.5g | %-12.5g | %-12.5g | %-12.5g", min_per_proc[0], min_per_proc[1], min_per_proc[2], min_per_proc[AtomSum]);
-      print_mesg(smesg);
+      utils::logmesg(lmp,"         RMS per Proc : {:>12.5g} | {:>12.5g} | {:>12.5g} | {:>12.5g}\n",
+                     rms_per_proc[0], rms_per_proc[1], rms_per_proc[2], rms_per_proc[AtomSum]);
+      utils::logmesg(lmp,"         MAX per Proc : {:>12.5g} | {:>12.5g} | {:>12.5g} | {:>12.5g}\n",
+                     max_per_proc[0], max_per_proc[1], max_per_proc[2], max_per_proc[AtomSum]);
+      utils::logmesg(lmp,"         MIN per Proc : {:>12.5g} | {:>12.5g} | {:>12.5g} | {:>12.5g}\n",
+                     min_per_proc[0], min_per_proc[1], min_per_proc[2], min_per_proc[AtomSum]);
     }
 
-    sprintf(smesg, "  AVG'd over %d time-steps", nTimes);
-    print_mesg(smesg);
-    sprintf(smesg, "  AVG'ing took %g sec", time_local);
-    print_mesg(smesg);
-
-#undef print_mesg
-
+    utils::logmesg(lmp, "  AVG'd over {} time-steps\n", nTimes);
+    utils::logmesg(lmp, "  AVG'ing took {} sec\n", time_local);
   }
 
   // Reset the counters.
   for (int i = 0; i < numDiagnosticCounters; ++i)
     diagnosticCounter[i] = 0;
-
-  return;
 }
 
 /* ---------------------------------------------------------------------- */
 
 template <typename DeviceType>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
 void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_zeroTemperatureViews, const int& i) const
 {
@@ -1903,12 +1676,13 @@ void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_zeroTemperatureViews, c
 
 template <typename DeviceType>
   template <int WT_FLAG, bool NEWTON_PAIR, int NEIGHFLAG>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
 void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_firstPairOperator<WT_FLAG,NEWTON_PAIR,NEIGHFLAG>, const int& ii) const
 {
   // Create an atomic view of sumWeights and dpdThetaLocal. Only needed
   // for Half/thread scenarios.
-  typedef Kokkos::View< E_FLOAT*, typename DAT::t_efloat_1d::array_layout, DeviceType, Kokkos::MemoryTraits< AtomicF< NEIGHFLAG >::value> > AtomicViewType;
+  typedef Kokkos::View< KK_FLOAT*, typename DAT::t_kkfloat_1d::array_layout, typename KKDevice<DeviceType>::value, Kokkos::MemoryTraits< AtomicF< NEIGHFLAG >::value> > AtomicViewType;
 
   AtomicViewType a_dpdThetaLocal = d_dpdThetaLocal;
   AtomicViewType a_sumWeights    = d_sumWeights;
@@ -1919,9 +1693,9 @@ void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_firstPairOperator<WT_FL
 
   const int i = d_ilist(ii);
 
-  const double xtmp = d_x(i,0);
-  const double ytmp = d_x(i,1);
-  const double ztmp = d_x(i,2);
+  const double xtmp = static_cast<double>(d_x(i,0));
+  const double ytmp = static_cast<double>(d_x(i,1));
+  const double ztmp = static_cast<double>(d_x(i,2));
   const int itype = d_type(i);
 
   const int jnum = d_numneigh(i);
@@ -1931,12 +1705,12 @@ void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_firstPairOperator<WT_FL
     const int j = (d_neighbors(i,jj) & NEIGHMASK);
     const int jtype = d_type(j);
 
-    const double delx = xtmp - d_x(j,0);
-    const double dely = ytmp - d_x(j,1);
-    const double delz = ztmp - d_x(j,2);
+    const double delx = xtmp - static_cast<double>(d_x(j,0));
+    const double dely = ytmp - static_cast<double>(d_x(j,1));
+    const double delz = ztmp - static_cast<double>(d_x(j,2));
     const double rsq = delx*delx + dely*dely + delz*delz;
 
-    const double cutsq_ij = d_cutsq(itype,jtype);
+    const double cutsq_ij = static_cast<double>(d_cutsq(itype,jtype));
 
     if (rsq < cutsq_ij)
     {
@@ -1950,26 +1724,27 @@ void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_firstPairOperator<WT_FL
       if (WT_FLAG == LUCY)
       {
         wij = (1.0+3.0*ratio) * (1.0-ratio)*(1.0-ratio)*(1.0-ratio);
-        i_dpdThetaLocal += wij / d_dpdTheta(j);
+        i_dpdThetaLocal += wij / static_cast<double>(d_dpdTheta(j));
         if ((NEIGHFLAG==HALF || NEIGHFLAG==HALFTHREAD) && (NEWTON_PAIR || j < nlocal))
-          a_dpdThetaLocal(j) += wij / d_dpdTheta(i);
+          a_dpdThetaLocal(j) += static_cast<KK_FLOAT>(wij / static_cast<double>(d_dpdTheta(i)));
       }
 
       i_sumWeights += wij;
       if ((NEIGHFLAG==HALF || NEIGHFLAG==HALFTHREAD) && (NEWTON_PAIR || j < nlocal))
-        a_sumWeights(j) += wij;
+        a_sumWeights(j) += static_cast<KK_FLOAT>(wij);
     }
   }
 
   // Update, don't assign, the array value (because another iteration may have hit it).
-  a_dpdThetaLocal(i) += i_dpdThetaLocal;
-  a_sumWeights(i) += i_sumWeights;
+  a_dpdThetaLocal(i) += static_cast<KK_FLOAT>(i_dpdThetaLocal);
+  a_sumWeights(i) += static_cast<KK_FLOAT>(i_sumWeights);
 }
 
 /* ---------------------------------------------------------------------- */
 
 template <typename DeviceType>
   template <int WT_FLAG, int LOCAL_TEMP_FLAG>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
 void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_2ndPairOperator<WT_FLAG,LOCAL_TEMP_FLAG>, const int& i) const
 {
@@ -1979,26 +1754,23 @@ void FixRxKokkos<DeviceType>::operator()(Tag_FixRxKokkos_2ndPairOperator<WT_FLAG
   if (WT_FLAG == LUCY)
   {
     wij = 1.0;
-    d_dpdThetaLocal(i) += wij / d_dpdTheta(i);
+    d_dpdThetaLocal(i) += static_cast<KK_FLOAT>(wij / static_cast<double>(d_dpdTheta(i)));
   }
-  d_sumWeights(i) += wij;
+  d_sumWeights(i) += static_cast<KK_FLOAT>(wij);
 
   // Normalized local temperature
   d_dpdThetaLocal(i) = d_dpdThetaLocal(i) / d_sumWeights(i);
 
   if (LOCAL_TEMP_FLAG == HARMONIC)
-    d_dpdThetaLocal(i) = 1.0 / d_dpdThetaLocal(i);
+    d_dpdThetaLocal(i) = static_cast<KK_FLOAT>(1.0) / d_dpdThetaLocal(i);
 }
 
 /* ---------------------------------------------------------------------- */
 
 template <typename DeviceType>
   template <int WT_FLAG, int LOCAL_TEMP_FLAG, bool NEWTON_PAIR, int NEIGHFLAG>
-void FixRxKokkos<DeviceType>::computeLocalTemperature()
+void FixRxKokkos<DeviceType>::computeLocalTemperatureKokkos()
 {
-  //typename ArrayTypes<DeviceType>::t_x_array_randomread d_x        = atomKK->k_x.view<DeviceType>();
-  //typename ArrayTypes<DeviceType>::t_int_1d_randomread  d_type     = atomKK->k_type.view<DeviceType>();
-  //typename ArrayTypes<DeviceType>::t_efloat_1d          d_dpdTheta = atomKK->k_dpdTheta.view<DeviceType>();
   d_x        = atomKK->k_x.view<DeviceType>();
   d_type     = atomKK->k_type.view<DeviceType>();
   d_dpdTheta = atomKK->k_dpdTheta.view<DeviceType>();
@@ -2009,67 +1781,43 @@ void FixRxKokkos<DeviceType>::computeLocalTemperature()
   nlocal = atom->nlocal;
   const int nghost = atom->nghost;
 
-  //printf("Inside FixRxKokkos::computeLocalTemperature: %d %d %d %d %d %d %d\n", WT_FLAG, LOCAL_TEMP_FLAG, NEWTON_PAIR, (int)lmp->kokkos->neighflag, NEIGHFLAG, nlocal, nghost);
-
-  // Pull from pairDPDE. The pairDPDEKK objects are protected so recreate here for now.
-  //pairDPDEKK->k_cutsq.template sync<DeviceType>();
-  //typename ArrayTypes<DeviceType>::t_ffloat_2d d_cutsq = pairDPDEKK->k_cutsq.template view<DeviceType();
-
-  //!< Copies pulled from pairDPDE for local use since pairDPDEKK's objects are protected.
-  //typename ArrayTypes<DeviceType>::tdual_ffloat_2d k_cutsq;
-  //typename ArrayTypes<DeviceType>::t_ffloat_2d     d_cutsq;
-  //double **h_cutsq;
-
   {
     const int ntypes = atom->ntypes;
 
-    //memoryKK->create_kokkos (k_cutsq, h_cutsq, ntypes+1, ntypes+1, "pair:cutsq");
-    if (ntypes+1 > k_cutsq.extent(0)) {
-      memoryKK->destroy_kokkos (k_cutsq);
-      memoryKK->create_kokkos (k_cutsq, ntypes+1, ntypes+1, "FixRxKokkos::k_cutsq");
+    if (ntypes+1 > (int) k_cutsq.extent(0)) {
+      k_cutsq = DAT::ttransform_kkfloat_2d();
+      k_cutsq = DAT::ttransform_kkfloat_2d("FixRxKokkos::k_cutsq", ntypes+1, ntypes+1);
       d_cutsq = k_cutsq.template view<DeviceType>();
     }
 
     for (int i = 1; i <= ntypes; ++i)
       for (int j = i; j <= ntypes; ++j)
       {
-        k_cutsq.h_view(i,j) = pairDPDE->cutsq[i][j];
-        k_cutsq.h_view(j,i) = k_cutsq.h_view(i,j);
+        k_cutsq.view_host()(i,j) = pairDPDE->cutsq[i][j];
+        k_cutsq.view_host()(j,i) = k_cutsq.view_host()(i,j);
       }
 
-    k_cutsq.template modify<LMPHostType>();
+    k_cutsq.modify_host();
     k_cutsq.template sync<DeviceType>();
   }
 
   // Initialize the local temperature weight array
   int sumWeightsCt = nlocal + (NEWTON_PAIR ? nghost : 0);
 
-  //memoryKK->create_kokkos (k_sumWeights, sumWeights, sumWeightsCt, "FixRxKokkos::sumWeights");
-  if (sumWeightsCt > k_sumWeights.template view<DeviceType>().extent(0)) {
+  if (sumWeightsCt > (int)k_sumWeights.template view<DeviceType>().extent(0)) {
     memoryKK->destroy_kokkos(k_sumWeights, sumWeights);
-    memoryKK->create_kokkos (k_sumWeights, sumWeightsCt, "FixRxKokkos::sumWeights");
+    memoryKK->create_kokkos(k_sumWeights, sumWeights, sumWeightsCt, "FixRxKokkos::sumWeights");
     d_sumWeights = k_sumWeights.template view<DeviceType>();
-    h_sumWeights = k_sumWeights.h_view;
+    h_sumWeights = k_sumWeights.view_host();
   }
-
-  // Initialize the accumulator to zero ...
-  //Kokkos::parallel_for (sumWeightsCt,
-  //      LAMMPS_LAMBDA(const int i)
-  //      {
-  //         d_sumWeights(i) = 0.0;
-  //      }
-  //   );
 
   Kokkos::parallel_for (Kokkos::RangePolicy<DeviceType, Tag_FixRxKokkos_zeroTemperatureViews>(0, sumWeightsCt), *this);
 
   // Local list views. (This isn't working!)
   NeighListKokkos<DeviceType>* k_list = static_cast<NeighListKokkos<DeviceType>*>(list);
-  if (not(list->kokkos))
+  if (!list->kokkos)
      error->one(FLERR,"list is not a Kokkos list\n");
 
-  //typename ArrayTypes<DeviceType>::t_neighbors_2d d_neighbors = k_list->d_neighbors;
-  //typename ArrayTypes<DeviceType>::t_int_1d       d_ilist     = k_list->d_ilist;
-  //typename ArrayTypes<DeviceType>::t_int_1d       d_numneigh  = k_list->d_numneigh;
   d_neighbors = k_list->d_neighbors;
   d_ilist     = k_list->d_ilist;
   d_numneigh  = k_list->d_numneigh;
@@ -2078,13 +1826,12 @@ void FixRxKokkos<DeviceType>::computeLocalTemperature()
 
   // loop over neighbors of my atoms
 #if 0
-  Kokkos::parallel_for ( inum,
+  Kokkos::parallel_for ( Kokkos::RangePolicy<DeviceType>(0,inum),
         LAMMPS_LAMBDA(const int ii)
         {
           // Create an atomic view of sumWeights and dpdThetaLocal. Only needed
           // for Half/thread scenarios.
-          //typedef Kokkos::View< E_FLOAT*, typename DAT::t_efloat_1d::array_layout, DeviceType, Kokkos::MemoryTraits< AtomicF< NEIGHFLAG >::value> > AtomicViewType;
-          typedef Kokkos::View< E_FLOAT*, typename DAT::t_efloat_1d::array_layout, DeviceType, Kokkos::MemoryTraits< AtomicF< NEIGHFLAG >::value> > AtomicViewType;
+          typedef Kokkos::View< KK_FLOAT*, typename DAT::t_kkfloat_1d::array_layout, typename KKDevice<DeviceType>::value, Kokkos::MemoryTraits< AtomicF< NEIGHFLAG >::value> > AtomicViewType;
 
           AtomicViewType a_dpdThetaLocal = d_dpdThetaLocal;
           AtomicViewType a_sumWeights    = d_sumWeights;
@@ -2151,7 +1898,7 @@ void FixRxKokkos<DeviceType>::computeLocalTemperature()
   k_sumWeights.   template modify<DeviceType>();
 
   // Communicate the sum dpdTheta and the weights on the host.
-  if (NEWTON_PAIR) comm->reverse_comm_fix(this);
+  if (NEWTON_PAIR) comm->reverse_comm(this);
 
   // Update the device view in case they got changed.
   k_dpdThetaLocal.template sync<DeviceType>();
@@ -2159,7 +1906,7 @@ void FixRxKokkos<DeviceType>::computeLocalTemperature()
 
   // self-interaction for local temperature
 #if 0
-  Kokkos::parallel_for ( nlocal,
+  Kokkos::parallel_for ( Kokkos::RangePolicy<DeviceType>(0,nlocal),
         LAMMPS_LAMBDA(const int i)
         {
           double wij = 0.0;
@@ -2188,23 +1935,27 @@ void FixRxKokkos<DeviceType>::computeLocalTemperature()
 /* ---------------------------------------------------------------------- */
 
 template <typename DeviceType>
-int FixRxKokkos<DeviceType>::pack_forward_comm(int n, int *list, double *buf, int pbc_flag, int *pbc)
+int FixRxKokkos<DeviceType>::pack_forward_comm(int n, int *list, double *buf, int /*pbc_flag*/, int * /*pbc*/)
 {
-  //printf("inside FixRxKokkos::pack_forward_comm %d\n", comm->me);
+  HAT::t_double_2d_lr h_dvector = atomKK->k_dvector.view_host();
 
-  HAT::t_float_2d h_dvector = atomKK->k_dvector.h_view;
+  const auto & h_species_ind_to_atom_prop_ind =
+    k_species_ind_to_atom_prop_ind.view_host();
+
+  const auto & h_species_ind_to_atom_prop_ind_old =
+    k_species_ind_to_atom_prop_ind_old.view_host();
 
   int m = 0;
   for (int ii = 0; ii < n; ii++) {
     const int jj = list[ii];
-    for(int ispecies = 0; ispecies < nspecies; ispecies++){
-      buf[m++] = h_dvector(ispecies,jj);
-      buf[m++] = h_dvector(ispecies+nspecies,jj);
+    for (int ispecies = 0; ispecies < nspecies; ispecies++) {
+      const auto atom_ind = h_species_ind_to_atom_prop_ind(ispecies);
+      const auto atom_ind_old = h_species_ind_to_atom_prop_ind_old(ispecies);
+
+      buf[m++] = h_dvector(atom_ind,jj);
+      buf[m++] = h_dvector(atom_ind_old,jj);
     }
   }
-
-  //printf("done with FixRxKokkos::pack_forward_comm %d\n", comm->me);
-
   return m;
 }
 
@@ -2213,20 +1964,25 @@ int FixRxKokkos<DeviceType>::pack_forward_comm(int n, int *list, double *buf, in
 template <typename DeviceType>
 void FixRxKokkos<DeviceType>::unpack_forward_comm(int n, int first, double *buf)
 {
-  //printf("inside FixRxKokkos::unpack_forward_comm %d\n", comm->me);
+  HAT::t_double_2d_lr h_dvector = atomKK->k_dvector.view_host();
 
-  HAT::t_float_2d h_dvector = atomKK->k_dvector.h_view;
+  const auto & h_species_ind_to_atom_prop_ind =
+    k_species_ind_to_atom_prop_ind.view_host();
+
+  const auto & h_species_ind_to_atom_prop_ind_old =
+    k_species_ind_to_atom_prop_ind_old.view_host();
 
   const int last = first + n ;
   int m = 0;
-  for (int ii = first; ii < last; ii++){
-    for (int ispecies = 0; ispecies < nspecies; ispecies++){
-      h_dvector(ispecies,ii) = buf[m++];
-      h_dvector(ispecies+nspecies,ii) = buf[m++];
+  for (int ii = first; ii < last; ii++) {
+    for (int ispecies = 0; ispecies < nspecies; ispecies++) {
+      const auto atom_ind = h_species_ind_to_atom_prop_ind(ispecies);
+      const auto atom_ind_old = h_species_ind_to_atom_prop_ind_old(ispecies);
+
+      h_dvector(atom_ind,ii) = buf[m++];
+      h_dvector(atom_ind_old,ii) = buf[m++];
     }
   }
-
-  //printf("done with FixRxKokkos::unpack_forward_comm %d\n", comm->me);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2234,10 +1990,9 @@ void FixRxKokkos<DeviceType>::unpack_forward_comm(int n, int first, double *buf)
 template <typename DeviceType>
 int FixRxKokkos<DeviceType>::pack_reverse_comm(int n, int first, double *buf)
 {
-  //printf("inside FixRxKokkos::pack_reverse_comm %d %d %d\n", comm->me, first, n);
   // Sync the host view.
-  k_dpdThetaLocal.template sync<LMPHostType>();
-  k_sumWeights.   template sync<LMPHostType>();
+  k_dpdThetaLocal.sync_host();
+  k_sumWeights.sync_host();
 
   const int last = first + n;
   int m = 0;
@@ -2246,8 +2001,6 @@ int FixRxKokkos<DeviceType>::pack_reverse_comm(int n, int first, double *buf)
     buf[m++] = h_dpdThetaLocal(i);
     buf[m++] = h_sumWeights(i);
   }
-  //printf("done with FixRxKokkos::pack_reverse_comm %d\n", comm->me);
-
   return m;
 }
 
@@ -2256,7 +2009,6 @@ int FixRxKokkos<DeviceType>::pack_reverse_comm(int n, int first, double *buf)
 template <typename DeviceType>
 void FixRxKokkos<DeviceType>::unpack_reverse_comm(int n, int *list, double *buf)
 {
-  // printf("inside FixRxKokkos::unpack_reverse_comm %d\n", comm->me);
   int m = 0;
   for (int i = 0; i < n; i++) {
     const int j = list[i];
@@ -2266,15 +2018,27 @@ void FixRxKokkos<DeviceType>::unpack_reverse_comm(int n, int *list, double *buf)
   }
 
   // Signal that the host view has been modified.
-  k_dpdThetaLocal.template modify<LMPHostType>();
-  k_sumWeights.   template modify<LMPHostType>();
+  k_dpdThetaLocal.modify_host();
+  k_sumWeights.   modify_host();
+}
 
-  // printf("done with FixRxKokkos::unpack_reverse_comm %d\n", comm->me);
+/* ----------------------------------------------------------------------
+   convert a pointer to the base class into one to this class, nullptr if
+   it points to an instance of another class.  this must be done here,
+   where the class is explicitly instantiated: elsewhere the dynamic_cast
+   uses a hidden local copy of the type information with the C++ ABI of
+   macOS on arm64, so the linker warns about different visibility settings
+------------------------------------------------------------------------- */
+
+template <typename DeviceType>
+FixRxKokkos<DeviceType> *FixRxKokkos<DeviceType>::cast(Fix *ptr)
+{
+  return dynamic_cast<FixRxKokkos<DeviceType> *>(ptr);
 }
 
 namespace LAMMPS_NS {
 template class FixRxKokkos<LMPDeviceType>;
-#ifdef KOKKOS_ENABLE_CUDA
+#ifdef LMP_KOKKOS_GPU
 template class FixRxKokkos<LMPHostType>;
 #endif
 }

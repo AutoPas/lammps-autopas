@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,41 +13,53 @@
 ------------------------------------------------------------------------- */
 
 #include "fix_bond_create.h"
-#include <mpi.h>
-#include <cstring>
-#include "update.h"
-#include "respa.h"
+
 #include "atom.h"
-#include "force.h"
-#include "pair.h"
 #include "comm.h"
-#include "neighbor.h"
-#include "neigh_list.h"
-#include "neigh_request.h"
-#include "random_mars.h"
-#include "memory.h"
 #include "error.h"
+#include "force.h"
+#include "graphics.h"
+#include "improper_hybrid.h"
+#include "math_const.h"
+#include "memory.h"
+#include "modify.h"
+#include "neigh_list.h"
+#include "neighbor.h"
+#include "pair.h"
+#include "random_mars.h"
+#include "respa.h"
+#include "update.h"
+
+#include <cstring>
+#include <utility>
 
 using namespace LAMMPS_NS;
 using namespace FixConst;
+using namespace MathConst;
 
-#define BIG 1.0e20
-#define DELTA 16
+static constexpr double BIG = 1.0e20;
+static constexpr int DELTA = 16;
+
+// values for molecule_keyword, matching fix_bond_react.cpp
+enum { OFF, INTER, INTRA };
 
 /* ---------------------------------------------------------------------- */
 
 FixBondCreate::FixBondCreate(LAMMPS *lmp, int narg, char **arg) :
   Fix(lmp, narg, arg),
-  bondcount(NULL), partner(NULL), finalpartner(NULL), distsq(NULL),
-  probability(NULL), created(NULL), copy(NULL), random(NULL), list(NULL)
+  bondcount(nullptr), partner(nullptr), finalpartner(nullptr), distsq(nullptr),
+  probability(nullptr), created(nullptr), copy(nullptr), random(nullptr), list(nullptr),
+  imgobjs(nullptr), imgparms(nullptr)
 {
-  if (narg < 8) error->all(FLERR,"Illegal fix bond/create command");
+  std::string fixname = fmt::format("fix {}", style);
+  if (narg < 8) utils::missing_cmd_args(FLERR, fixname, error);
+  if (atom->molecular != Atom::MOLECULAR)
+    error->all(FLERR, 2, "Cannot use fix {} with non-molecular systems", style);
 
-  MPI_Comm_rank(world,&me);
+  nevery = utils::inumeric(FLERR,arg[3],false,lmp);
+  if (nevery <= 0) error->all(FLERR, 3, "Illegal fix {} nevery value {}", style, nevery);
 
-  nevery = force->inumeric(FLERR,arg[3]);
-  if (nevery <= 0) error->all(FLERR,"Illegal fix bond/create command");
-
+  dynamic_group_allow = 1;
   force_reneighbor = 1;
   next_reneighbor = -1;
   vector_flag = 1;
@@ -54,17 +67,19 @@ FixBondCreate::FixBondCreate(LAMMPS *lmp, int narg, char **arg) :
   global_freq = 1;
   extvector = 0;
 
-  iatomtype = force->inumeric(FLERR,arg[4]);
-  jatomtype = force->inumeric(FLERR,arg[5]);
-  double cutoff = force->numeric(FLERR,arg[6]);
-  btype = force->inumeric(FLERR,arg[7]);
+  vizsteps = 1000;
+
+  iatomtype = utils::expand_type_int(FLERR, arg[4], Atom::ATOM, lmp);
+  jatomtype = utils::expand_type_int(FLERR, arg[5], Atom::ATOM, lmp);
+  double cutoff = utils::numeric(FLERR,arg[6],false,lmp);
+  btype = utils::expand_type_int(FLERR, arg[7], Atom::BOND, lmp);
 
   if (iatomtype < 1 || iatomtype > atom->ntypes ||
       jatomtype < 1 || jatomtype > atom->ntypes)
-    error->all(FLERR,"Invalid atom type in fix bond/create command");
-  if (cutoff < 0.0) error->all(FLERR,"Illegal fix bond/create command");
+    error->all(FLERR,"Invalid atom type in fix {} command", style);
+  if (cutoff < 0.0) error->all(FLERR, 6, "Illegal fix {} cutoff value {}", style, cutoff);
   if (btype < 1 || btype > atom->nbondtypes)
-    error->all(FLERR,"Invalid bond type in fix bond/create command");
+    error->all(FLERR, 7, "Invalid bond type {} in fix {} command", btype, style);
 
   cutsq = cutoff*cutoff;
 
@@ -77,71 +92,95 @@ FixBondCreate::FixBondCreate(LAMMPS *lmp, int narg, char **arg) :
   fraction = 1.0;
   int seed = 12345;
   atype = dtype = itype = 0;
+  molecule_keyword = OFF;
+  constrainflag = 0;
+  constrainpass = 0;
+  amin = 0;
+  amax = 180;
 
   int iarg = 8;
   while (iarg < narg) {
     if (strcmp(arg[iarg],"iparam") == 0) {
-      if (iarg+3 > narg) error->all(FLERR,"Illegal fix bond/create command");
-      imaxbond = force->inumeric(FLERR,arg[iarg+1]);
-      inewtype = force->inumeric(FLERR,arg[iarg+2]);
-      if (imaxbond < 0) error->all(FLERR,"Illegal fix bond/create command");
-      if (inewtype < 1 || inewtype > atom->ntypes)
-        error->all(FLERR,"Invalid atom type in fix bond/create command");
+      if (iarg+3 > narg) utils::missing_cmd_args(FLERR,fixname + " iparam", error);
+      imaxbond = utils::inumeric(FLERR, arg[iarg+1], false, lmp);
+      inewtype = utils::expand_type_int(FLERR, arg[iarg+2], Atom::ATOM, lmp);
+      if (imaxbond < 0)
+        error->all(FLERR, iarg + 1, "Invalid fix {} iparam imaxbond value {}", style, imaxbond);
+      if ((inewtype < 1) || (inewtype > atom->ntypes))
+        error->all(FLERR, iarg + 2, "Invalid atom type {} in fix {} iparam command", inewtype, style);
       iarg += 3;
     } else if (strcmp(arg[iarg],"jparam") == 0) {
-      if (iarg+3 > narg) error->all(FLERR,"Illegal fix bond/create command");
-      jmaxbond = force->inumeric(FLERR,arg[iarg+1]);
-      jnewtype = force->inumeric(FLERR,arg[iarg+2]);
-      if (jmaxbond < 0) error->all(FLERR,"Illegal fix bond/create command");
-      if (jnewtype < 1 || jnewtype > atom->ntypes)
-        error->all(FLERR,"Invalid atom type in fix bond/create command");
+      if (iarg+3 > narg) utils::missing_cmd_args(FLERR,fixname + " jparam", error);
+      jmaxbond = utils::inumeric(FLERR, arg[iarg+1], false, lmp);
+      jnewtype = utils::expand_type_int(FLERR, arg[iarg+2], Atom::ATOM, lmp);
+      if (jmaxbond < 0)
+        error->all(FLERR, iarg + 1, "Invalid fix {} jparam jmaxbond value {}", style, jmaxbond);
+      if ((jnewtype < 1) || (jnewtype > atom->ntypes))
+        error->all(FLERR, iarg + 2, "Invalid atom type {} in fix {} jparam command", jnewtype, style);
       iarg += 3;
     } else if (strcmp(arg[iarg],"prob") == 0) {
-      if (iarg+3 > narg) error->all(FLERR,"Illegal fix bond/create command");
-      fraction = force->numeric(FLERR,arg[iarg+1]);
-      seed = force->inumeric(FLERR,arg[iarg+2]);
-      if (fraction < 0.0 || fraction > 1.0)
-        error->all(FLERR,"Illegal fix bond/create command");
-      if (seed <= 0) error->all(FLERR,"Illegal fix bond/create command");
+      if (iarg+3 > narg) utils::missing_cmd_args(FLERR,fixname + " prob", error);
+      fraction = utils::numeric(FLERR, arg[iarg+1], false, lmp);
+      seed = utils::inumeric(FLERR, arg[iarg+2], false, lmp);
+      if ((fraction < 0.0) || (fraction > 1.0))
+        error->all(FLERR, iarg + 1, "Invalid fix {} prob fraction value {}", style, fraction);
+      if (seed <= 0) error->all(FLERR,"Invalid fix {} prob seed value {}", style, seed);
       iarg += 3;
     } else if (strcmp(arg[iarg],"atype") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal fix bond/create command");
-      atype = force->inumeric(FLERR,arg[iarg+1]);
-      if (atype < 0) error->all(FLERR,"Illegal fix bond/create command");
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, fixname + " atype", error);
+      atype = utils::expand_type_int(FLERR, arg[iarg+1], Atom::ANGLE, lmp);
+      if (atype < 0) error->all(FLERR, iarg + 1, "Invalid fix {} atype value {}", style, atype);
       iarg += 2;
     } else if (strcmp(arg[iarg],"dtype") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal fix bond/create command");
-      dtype = force->inumeric(FLERR,arg[iarg+1]);
-      if (dtype < 0) error->all(FLERR,"Illegal fix bond/create command");
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, fixname + " dtype", error);
+      dtype = utils::expand_type_int(FLERR, arg[iarg+1], Atom::DIHEDRAL, lmp);
+      if (dtype < 0) error->all(FLERR, iarg + 1, "Invalid fix {} dtype value {}", style, dtype);
       iarg += 2;
     } else if (strcmp(arg[iarg],"itype") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal fix bond/create command");
-      itype = force->inumeric(FLERR,arg[iarg+1]);
-      if (itype < 0) error->all(FLERR,"Illegal fix bond/create command");
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, fixname + " itype", error);
+      itype = utils::expand_type_int(FLERR, arg[iarg+1], Atom::IMPROPER, lmp);
+      if (itype < 0) error->all(FLERR, iarg + 1, "Invalid fix {} itype value {}", style, itype);
       iarg += 2;
-    } else error->all(FLERR,"Illegal fix bond/create command");
+    } else if (strcmp(arg[iarg],"molecule") == 0) {
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, fixname + " molecule", error);
+      if (strcmp(arg[iarg+1],"off") == 0) molecule_keyword = OFF; //default
+      else if (strcmp(arg[iarg+1],"inter") == 0) molecule_keyword = INTER;
+      else if (strcmp(arg[iarg+1],"intra") == 0) molecule_keyword = INTRA;
+      else error->all(FLERR, iarg + 1, "Unknown option {} for fix {} molecule", arg[iarg+1], style);
+      iarg += 2;
+    } else if (strcmp(arg[iarg],"aconstrain") == 0 &&
+        strcmp(style,"bond/create/angle") == 0) {
+      if (iarg+3 > narg) utils::missing_cmd_args(FLERR,"fix bond/create/angle aconstrain", error);
+      amin = utils::numeric(FLERR, arg[iarg+1], false, lmp);
+      amax = utils::numeric(FLERR, arg[iarg+2], false, lmp);
+      if (amin >= amax) error->all(FLERR,"Illegal fix bond/create/angle aconstrain command");
+      if ((amin < 0) || (amin > 180))
+        error->all(FLERR,"Invalid fix bond/create/angle aconstrain amin value {}", amin);
+      if ((amax < 0) || (amax > 180))
+        error->all(FLERR,"Invalid fix bond/create/angle aconstrain amax value {}", amax);
+      amin = (MY_PI/180.0) * amin;
+      amax = (MY_PI/180.0) * amax;
+      constrainflag = 1;
+      iarg += 3;
+    } else error->all(FLERR, iarg, "Unknown fix {} keyword {}", style, arg[iarg]);
   }
 
   // error check
 
-  if (atom->molecular != 1)
-    error->all(FLERR,"Cannot use fix bond/create with non-molecular systems");
-  if (iatomtype == jatomtype &&
-      ((imaxbond != jmaxbond) || (inewtype != jnewtype)))
-    error->all(FLERR,
-               "Inconsistent iparam/jparam values in fix bond/create command");
+  if ((iatomtype == jatomtype) && ((imaxbond != jmaxbond) || (inewtype != jnewtype)))
+    error->all(FLERR, Error::NOLASTLINE, "Inconsistent iparam/jparam values in fix {} command", style);
 
   // initialize Marsaglia RNG with processor-unique seed
 
-  random = new RanMars(lmp,seed + me);
+  random = new RanMars(lmp, seed + comm->me);
 
   // perform initial allocation of atom-based arrays
   // register with Atom class
   // bondcount values will be initialized in setup()
 
-  bondcount = NULL;
-  grow_arrays(atom->nmax);
-  atom->add_callback(0);
+  bondcount = nullptr;
+  FixBondCreate::grow_arrays(atom->nmax);
+  atom->add_callback(Atom::GROW);
   countflag = 0;
 
   // set comm sizes needed by this fix
@@ -153,11 +192,11 @@ FixBondCreate::FixBondCreate(LAMMPS *lmp, int narg, char **arg) :
   // allocate arrays local to this fix
 
   nmax = 0;
-  partner = finalpartner = NULL;
-  distsq = NULL;
+  partner = finalpartner = nullptr;
+  distsq = nullptr;
 
   maxcreate = 0;
-  created = NULL;
+  created = nullptr;
 
   // copy = special list for one atom
   // size = ms^2 + ms is sufficient
@@ -180,7 +219,7 @@ FixBondCreate::~FixBondCreate()
 {
   // unregister callbacks to this fix from Atom class
 
-  atom->delete_callback(id,0);
+  atom->delete_callback(id,Atom::GROW);
 
   delete random;
 
@@ -192,6 +231,21 @@ FixBondCreate::~FixBondCreate()
   memory->destroy(distsq);
   memory->destroy(created);
   delete [] copy;
+  memory->destroy(imgobjs);
+  memory->destroy(imgparms);
+}
+
+/* ---------------------------------------------------------------------- */
+
+int FixBondCreate::modify_param(int narg, char **arg)
+{
+  if (strcmp(arg[0],"vizsteps") == 0) {
+    if (narg < 2) utils::missing_cmd_args(FLERR, "fix_modify bond/create", error);
+    vizsteps = utils::inumeric(FLERR, arg[1], false, lmp);
+    return 2;
+  }
+
+  return 0;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -208,13 +262,26 @@ int FixBondCreate::setmask()
 
 void FixBondCreate::init()
 {
-  if (strstr(update->integrate_style,"respa"))
-    nlevels_respa = ((Respa *) update->integrate)->nlevels;
+  if (utils::strmatch(update->integrate_style,"^respa"))
+    nlevels_respa = (dynamic_cast<Respa *>(update->integrate))->nlevels;
 
   // check cutoff for iatomtype,jatomtype
 
-  if (force->pair == NULL || cutsq > force->pair->cutsq[iatomtype][jatomtype])
-    error->all(FLERR,"Fix bond/create cutoff is longer than pairwise cutoff");
+  if ((force->pair == nullptr) || (cutsq > force->pair->cutsq[iatomtype][jatomtype]))
+    error->all(FLERR, Error::NOLASTLINE, "Fix {} cutoff is longer than pairwise cutoff", style);
+
+  // warn if more than one fix {} or also a fix bond/break
+  // because this fix stores per-atom state in bondcount
+  //   if other fixes create/break bonds, this fix will not know about it
+
+  int count = 0;
+  for (const auto &ifix : modify->get_fix_list()) {
+    if (utils::strmatch(ifix->style, "^bond/create")) count++;
+    if (utils::strmatch(ifix->style, "^bond/break")) count++;
+  }
+  if ((count > 1) && (comm->me == 0))
+    error->warning(FLERR, "Using fix {} multiple times or with fix bond/break "
+                   "may not work as expected", style);
 
   // enable angle/dihedral/improper creation if atype/dtype/itype
   //   option was used and a force field has been specified
@@ -222,33 +289,40 @@ void FixBondCreate::init()
   if (atype && force->angle) {
     angleflag = 1;
     if (atype > atom->nangletypes)
-      error->all(FLERR,"Fix bond/create angle type is invalid");
+      error->all(FLERR, Error::NOLASTLINE, "Fix {} angle type is invalid", style);
   } else angleflag = 0;
 
   if (dtype && force->dihedral) {
     dihedralflag = 1;
     if (dtype > atom->ndihedraltypes)
-      error->all(FLERR,"Fix bond/create dihedral type is invalid");
+      error->all(FLERR, Error::NOLASTLINE, "Fix {} dihedral type is invalid", style);
   } else dihedralflag = 0;
 
   if (itype && force->improper) {
     improperflag = 1;
     if (itype > atom->nimpropertypes)
-      error->all(FLERR,"Fix bond/create improper type is invalid");
+      error->all(FLERR, Error::NOLASTLINE, "Fix {} improper type is invalid", style);
   } else improperflag = 0;
 
-  if (force->improper) {
-    if (force->improper_match("class2") || force->improper_match("ring"))
-      error->all(FLERR,"Cannot yet use fix bond/create with this "
-                 "improper style");
+  // creating impropers assumes that their first atom is the central atom
+
+  if (improperflag && force->improper) {
+    auto check = [&](Improper *improper, const char *name) {
+      if (improper && (improper->central_atom() > 0))
+        error->all(FLERR, Error::NOLASTLINE,
+                   "Fix {} does not support improper style {}, since its central atom is not "
+                   "the first atom of an improper", style, name);
+    };
+    auto *hybrid = dynamic_cast<ImproperHybrid *>(force->improper);
+    if (hybrid) {
+      for (int i = 0; i < hybrid->nstyles; ++i) check(hybrid->styles[i], hybrid->keywords[i]);
+    } else {
+      check(force->improper, force->improper_style);
+    }
   }
 
   // need a half neighbor list, built every Nevery steps
-
-  int irequest = neighbor->request(this,instance_me);
-  neighbor->requests[irequest]->pair = 0;
-  neighbor->requests[irequest]->fix = 1;
-  neighbor->requests[irequest]->occasional = 1;
+  neighbor->add_request(this, NeighConst::REQ_OCCASIONAL);
 
   lastcheck = -1;
 }
@@ -294,8 +368,8 @@ void FixBondCreate::setup(int /*vflag*/)
         if (newton_bond) {
           m = atom->map(bond_atom[i][j]);
           if (m < 0)
-            error->one(FLERR,"Fix bond/create needs ghost atoms "
-                       "from further away");
+            error->one(FLERR, Error::NOLASTLINE,
+                       "Fix {} needs ghost atoms from further away", style);
           bondcount[m]++;
         }
       }
@@ -304,7 +378,7 @@ void FixBondCreate::setup(int /*vflag*/)
   // if newton_bond is set, need to sum bondcount
 
   commflag = 1;
-  if (newton_bond) comm->reverse_comm_fix(this,1);
+  if (newton_bond) comm->reverse_comm(this,1);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -335,7 +409,7 @@ void FixBondCreate::post_integrate()
   // forward comm of bondcount, so ghosts have it
 
   commflag = 1;
-  comm->forward_comm_fix(this,1);
+  comm->forward_comm(this,1);
 
   // resize bond partner list and initialize it
   // probability array overlays distsq array
@@ -373,7 +447,15 @@ void FixBondCreate::post_integrate()
   int *mask = atom->mask;
   int *type = atom->type;
 
-  neighbor->build_one(list,1);
+  // communicate partner and 1-2 special neighbors
+  // to correctly handle angle constraints
+
+  if (constrainflag) {
+    commflag = 3;
+    comm->forward_comm(this);
+  }
+
+  neighbor->build_one(list);
   inum = list->inum;
   ilist = list->ilist;
   numneigh = list->numneigh;
@@ -393,6 +475,13 @@ void FixBondCreate::post_integrate()
       j = jlist[jj];
       j &= NEIGHMASK;
       if (!(mask[j] & groupbit)) continue;
+      // Copied from lines 1169 - 1173 of REACTION/fix_bond_react.cpp
+      if (molecule_keyword == INTER) {
+        if (atom->molecule[i] == atom->molecule[j]) continue;
+      } else if (molecule_keyword == INTRA) {
+        if (atom->molecule[i] != atom->molecule[j]) continue;
+      }
+
       jtype = type[j];
 
       possible = 0;
@@ -420,6 +509,11 @@ void FixBondCreate::post_integrate()
       rsq = delx*delx + dely*dely + delz*delz;
       if (rsq >= cutsq) continue;
 
+      if (constrainflag) {
+        constrainpass = constrain(i,j,amin,amax);
+        if (!constrainpass) continue;
+      }
+
       if (rsq < distsq[i]) {
         partner[i] = tag[j];
         distsq[i] = rsq;
@@ -428,6 +522,7 @@ void FixBondCreate::post_integrate()
         partner[j] = tag[i];
         distsq[j] = rsq;
       }
+
     }
   }
 
@@ -435,7 +530,7 @@ void FixBondCreate::post_integrate()
   // not needed if newton_pair off since I,J pair was seen by both procs
 
   commflag = 2;
-  if (force->newton_pair) comm->reverse_comm_fix(this);
+  if (force->newton_pair) comm->reverse_comm(this);
 
   // each atom now knows its winning partner
   // for prob check, generate random value for each atom with a bond partner
@@ -447,7 +542,7 @@ void FixBondCreate::post_integrate()
   }
 
   commflag = 2;
-  comm->forward_comm_fix(this,2);
+  comm->forward_comm(this,2);
 
   // create bonds for atoms I own
   // only if both atoms list each other as winning bond partner
@@ -479,7 +574,7 @@ void FixBondCreate::post_integrate()
 
     if (!newton_bond || tag[i] < tag[j]) {
       if (num_bond[i] == atom->bond_per_atom)
-        error->one(FLERR,"New bond exceeded bonds per atom in fix bond/create");
+        error->one(FLERR, Error::NOLASTLINE, "New bond from fix {} exceeded bonds per atom limit", style);
       bond_type[i][num_bond[i]] = btype;
       bond_atom[i][num_bond[i]] = tag[j];
       num_bond[i]++;
@@ -502,8 +597,7 @@ void FixBondCreate::post_integrate()
       if (m < n2) n2--;
     }
     if (n3 == atom->maxspecial)
-      error->one(FLERR,
-                 "New bond exceeded special list size in fix bond/create");
+      error->one(FLERR, Error::NOLASTLINE, "New bond from fix {} exceeds special list size limit", style);
     for (m = n3; m > n1; m--) slist[m] = slist[m-1];
     slist[n1] = tag[j];
     nspecial[i][0] = n1+1;
@@ -525,6 +619,12 @@ void FixBondCreate::post_integrate()
     finalpartner[i] = tag[j];
     finalpartner[j] = tag[i];
     if (tag[i] < tag[j]) ncreate++;
+
+    // record atoms involved in created bond
+    if (vizsteps > 0) {
+      vizatoms[tag[i]] = vizsteps;
+      vizatoms[tag[j]] = vizsteps;
+    }
   }
 
   // tally stats
@@ -534,7 +634,7 @@ void FixBondCreate::post_integrate()
   atom->nbonds += createcount;
 
   // trigger reneighboring if any bonds were formed
-  // this insures neigh lists will immediately reflect the topology changes
+  // this ensures neigh lists will immediately reflect the topology changes
   // done if any bonds created
 
   if (createcount) next_reneighbor = update->ntimestep;
@@ -544,13 +644,13 @@ void FixBondCreate::post_integrate()
   // 1-2 neighs already reflect created bonds
 
   commflag = 3;
-  comm->forward_comm_fix(this);
+  comm->forward_comm(this);
 
   // create list of broken bonds that influence my owned atoms
   //   even if between owned-ghost or ghost-ghost atoms
   // finalpartner is now set for owned and ghost atoms so loop over nall
   // OK if duplicates in broken list due to ghosts duplicating owned atoms
-  // check J < 0 to insure a broken bond to unknown atom is included
+  // check J < 0 to ensure a broken bond to unknown atom is included
   //   i.e. a bond partner outside of cutoff length
 
   ncreate = 0;
@@ -573,12 +673,23 @@ void FixBondCreate::post_integrate()
 
   update_topology();
 
-  // DEBUG
-  //print_bb();
+  // if visualization support is enabled, age vizatoms and remove expired ones
+  if (vizsteps > 0) {
+    std::vector<tagint> eraseme;
+    for (const auto &[key, value] : vizatoms) {
+      int idx = atom->map(key);
+      if ((idx < 0) || (value < 0)) {
+        eraseme.push_back(key);
+        continue;
+      }
+      vizatoms[key] = value - nevery;
+    }
+    for (const auto &key : eraseme) vizatoms.erase(key);
+  }
 }
 
 /* ----------------------------------------------------------------------
-   insure all atoms 2 hops away from owned atoms are in ghost list
+   ensure all atoms 2 hops away from owned atoms are in ghost list
    this allows dihedral 1-2-3-4 to be properly created
      and special list of 1 to be properly updated
    if I own atom 1, but not 2,3,4, and bond 3-4 is added
@@ -605,7 +716,7 @@ void FixBondCreate::check_ghosts()
   int flagall;
   MPI_Allreduce(&flag,&flagall,1,MPI_INT,MPI_SUM,world);
   if (flagall)
-    error->all(FLERR,"Fix bond/create needs ghost atoms from further away");
+    error->all(FLERR, Error::NOLASTLINE, "Fix {} needs ghost atoms from further away", style);
   lastcheck = update->ntimestep;
 }
 
@@ -635,11 +746,6 @@ void FixBondCreate::update_topology()
   ndihedrals = 0;
   nimpropers = 0;
   overflow = 0;
-
-  //printf("NCREATE %d: ",ncreate);
-  //for (i = 0; i < ncreate; i++)
-  //  printf(" %d %d,",created[i][0],created[i][1]);
-  //printf("\n");
 
   for (i = 0; i < nlocal; i++) {
     influenced = 0;
@@ -675,8 +781,9 @@ void FixBondCreate::update_topology()
 
   int overflowall;
   MPI_Allreduce(&overflow,&overflowall,1,MPI_INT,MPI_SUM,world);
-  if (overflowall) error->all(FLERR,"Fix bond/create induced too many "
-                              "angles/dihedrals/impropers per atom");
+  if (overflowall)
+    error->all(FLERR, Error::NOLASTLINE,
+               "Fix {} induced too many angles/dihedrals/impropers per atom", style);
 
   int newton_bond = force->newton_bond;
 
@@ -729,7 +836,7 @@ void FixBondCreate::rebuild_special_one(int m)
   for (i = 0; i < cn1; i++) {
     n = atom->map(copy[i]);
     if (n < 0)
-      error->one(FLERR,"Fix bond/create needs ghost atoms from further away");
+      error->one(FLERR, Error::NOLASTLINE, "Fix {} needs ghost atoms from further away", style);
     slist = special[n];
     n1 = nspecial[n][0];
     for (j = 0; j < n1; j++)
@@ -738,7 +845,7 @@ void FixBondCreate::rebuild_special_one(int m)
 
   cn2 = dedup(cn1,cn2,copy);
   if (cn2 > atom->maxspecial)
-    error->one(FLERR,"Special list size exceeded in fix bond/create");
+    error->one(FLERR, Error::NOLASTLINE, "Special list size exceeded in fix {}", style);
 
   // new 1-4 neighs of atom M, based on 1-2 neighs of 1-3 neighs
   // exclude self
@@ -748,7 +855,7 @@ void FixBondCreate::rebuild_special_one(int m)
   for (i = cn1; i < cn2; i++) {
     n = atom->map(copy[i]);
     if (n < 0)
-      error->one(FLERR,"Fix bond/create needs ghost atoms from further away");
+      error->one(FLERR, Error::NOLASTLINE, "Fix {} needs ghost atoms from further away", style);
     slist = special[n];
     n1 = nspecial[n][0];
     for (j = 0; j < n1; j++)
@@ -757,14 +864,14 @@ void FixBondCreate::rebuild_special_one(int m)
 
   cn3 = dedup(cn2,cn3,copy);
   if (cn3 > atom->maxspecial)
-    error->one(FLERR,"Special list size exceeded in fix bond/create");
+    error->one(FLERR, Error::NOLASTLINE, "Special list size exceeded in fix {}", style);
 
   // store new special list with atom M
 
   nspecial[m][0] = cn1;
   nspecial[m][1] = cn2;
   nspecial[m][2] = cn3;
-  memcpy(special[m],copy,cn3*sizeof(int));
+  memcpy(special[m],copy,cn3*sizeof(tagint));
 }
 
 /* ----------------------------------------------------------------------
@@ -842,7 +949,7 @@ void FixBondCreate::create_angles(int m)
     i2 = s1list[i];
     i2local = atom->map(i2);
     if (i2local < 0)
-      error->one(FLERR,"Fix bond/create needs ghost atoms from further away");
+      error->one(FLERR, Error::NOLASTLINE, "Fix {} needs ghost atoms from further away", style);
     s2list = special[i2local];
     n2 = nspecial[i2local][0];
 
@@ -901,6 +1008,26 @@ void FixBondCreate::create_dihedrals(int m)
   tagint *dihedral_atom3 = atom->dihedral_atom3[m];
   tagint *dihedral_atom4 = atom->dihedral_atom4[m];
 
+  // store dihedrals with the ID of the 2nd atom smaller than the ID of the 3rd atom
+  // this matches the order of the loops below with newton_bond on, and for
+  //   newton_bond off it makes all 4 copies of a dihedral the same
+
+  auto add_dihedral = [&](tagint a1, tagint a2, tagint a3, tagint a4) {
+    if (a2 > a3) {
+      std::swap(a1,a4);
+      std::swap(a2,a3);
+    }
+    if (num_dihedral < atom->dihedral_per_atom) {
+      dihedral_type[num_dihedral] = dtype;
+      dihedral_atom1[num_dihedral] = a1;
+      dihedral_atom2[num_dihedral] = a2;
+      dihedral_atom3[num_dihedral] = a3;
+      dihedral_atom4[num_dihedral] = a4;
+      num_dihedral++;
+      ndihedrals++;
+    } else overflow = 1;
+  };
+
   // atom M is 2nd atom in dihedral
   // double loop over 1-2 neighs
   // two triple loops: one over neighs at each end of triplet
@@ -923,7 +1050,7 @@ void FixBondCreate::create_dihedrals(int m)
       if (force->newton_bond && i2 > i3) continue;
       i3local = atom->map(i3);
       if (i3local < 0)
-        error->one(FLERR,"Fix bond/create needs ghost atoms from further away");
+        error->one(FLERR, Error::NOLASTLINE, "Fix {} needs ghost atoms from further away", style);
       s3list = special[i3local];
       n3 = nspecial[i3local][0];
 
@@ -943,15 +1070,7 @@ void FixBondCreate::create_dihedrals(int m)
         }
         if (n < ncreate) {
           // NOTE: this is place to check atom types of i3,i2,i1,i4
-          if (num_dihedral < atom->dihedral_per_atom) {
-            dihedral_type[num_dihedral] = dtype;
-            dihedral_atom1[num_dihedral] = i1;
-            dihedral_atom2[num_dihedral] = i2;
-            dihedral_atom3[num_dihedral] = i3;
-            dihedral_atom4[num_dihedral] = i4;
-            num_dihedral++;
-            ndihedrals++;
-          } else overflow = 1;
+          add_dihedral(i1,i2,i3,i4);
         }
       }
     }
@@ -962,7 +1081,7 @@ void FixBondCreate::create_dihedrals(int m)
     if (force->newton_bond && i2 > i1) continue;
     i1local = atom->map(i1);
     if (i1local < 0)
-      error->one(FLERR,"Fix bond/create needs ghost atoms from further away");
+      error->one(FLERR, Error::NOLASTLINE, "Fix {} needs ghost atoms from further away", style);
     s3list = special[i1local];
     n3 = nspecial[i1local][0];
 
@@ -985,15 +1104,7 @@ void FixBondCreate::create_dihedrals(int m)
         }
         if (n < ncreate) {
           // NOTE: this is place to check atom types of i3,i2,i1,i4
-          if (num_dihedral < atom->dihedral_per_atom) {
-            dihedral_type[num_dihedral] = dtype;
-            dihedral_atom1[num_dihedral] = i3;
-            dihedral_atom2[num_dihedral] = i2;
-            dihedral_atom3[num_dihedral] = i1;
-            dihedral_atom4[num_dihedral] = i4;
-            num_dihedral++;
-            ndihedrals++;
-          } else overflow = 1;
+          add_dihedral(i3,i2,i1,i4);
         }
       }
     }
@@ -1012,7 +1123,7 @@ void FixBondCreate::create_dihedrals(int m)
     i2 = s1list[i];
     i2local = atom->map(i2);
     if (i2local < 0)
-      error->one(FLERR,"Fix bond/create needs ghost atoms from further away");
+      error->one(FLERR, Error::NOLASTLINE, "Fix {} needs ghost atoms from further away", style);
     s2list = special[i2local];
     n2 = nspecial[i2local][0];
 
@@ -1021,7 +1132,7 @@ void FixBondCreate::create_dihedrals(int m)
       if (i3 == i1) continue;
       i3local = atom->map(i3);
       if (i3local < 0)
-        error->one(FLERR,"Fix bond/create needs ghost atoms from further away");
+        error->one(FLERR, Error::NOLASTLINE, "Fix {} needs ghost atoms from further away", style);
       s3list = special[i3local];
       n3 = nspecial[i3local][0];
 
@@ -1041,19 +1152,13 @@ void FixBondCreate::create_dihedrals(int m)
         }
         if (n < ncreate) {
           // NOTE: this is place to check atom types of i3,i2,i1,i4
-          if (num_dihedral < atom->dihedral_per_atom) {
-            dihedral_type[num_dihedral] = dtype;
-            dihedral_atom1[num_dihedral] = i1;
-            dihedral_atom2[num_dihedral] = i2;
-            dihedral_atom3[num_dihedral] = i3;
-            dihedral_atom4[num_dihedral] = i4;
-            num_dihedral++;
-            ndihedrals++;
-          } else overflow = 1;
+          add_dihedral(i1,i2,i3,i4);
         }
       }
     }
   }
+
+  atom->num_dihedral[m] = num_dihedral;
 }
 
 /* ----------------------------------------------------------------------
@@ -1066,7 +1171,7 @@ void FixBondCreate::create_dihedrals(int m)
 
 void FixBondCreate::create_impropers(int m)
 {
-  int i,j,k,n,i1local,n1,n2;
+  int i,j,k,l,n,i1local,n1,n2;
   tagint i1,i2,i3,i4;
   tagint *s1list,*s2list;
 
@@ -1128,40 +1233,44 @@ void FixBondCreate::create_impropers(int m)
   atom->num_improper[m] = num_improper;
   if (force->newton_bond) return;
 
-  // for newton_bond off, also consider atom M as atom 2 in improper
+  // for newton_bond off, also consider atom M as one of the other 3 atoms
+  //   of impropers whose central atom is a 1-2 neighbor of atom M
+  // loop over the 1-2 neighbors of the central atom like above,
+  //   so that all 4 copies of an improper are the same
 
-  i2 = tag[m];
   n2 = nspecial[m][0];
   s2list = special[m];
 
-  for (i = 0; i < n2; i++) {
-    i1 = s2list[i];
+  for (l = 0; l < n2; l++) {
+    i1 = s2list[l];
     i1local = atom->map(i1);
     if (i1local < 0)
-      error->one(FLERR,"Fix bond/create needs ghost atoms from further away");
+      error->one(FLERR, Error::NOLASTLINE, "Fix {} needs ghost atoms from further away", style);
     s1list = special[i1local];
     n1 = nspecial[i1local][0];
 
-    for (j = 0; j < n1; j++) {
-      i3 = s1list[j];
-      if (i3 == i1 || i3 == i2) continue;
+    for (i = 0; i < n1; i++) {
+      i2 = s1list[i];
+      for (j = i+1; j < n1; j++) {
+        i3 = s1list[j];
+        for (k = j+1; k < n1; k++) {
+          i4 = s1list[k];
+          if ((i2 != tag[m]) && (i3 != tag[m]) && (i4 != tag[m])) continue;
 
-      for (k = j+1; k < n1; k++) {
-        i4 = s1list[k];
-        if (i4 == i1 || i4 == i2) continue;
+          // improper = i1-i2-i3-i4
 
-        // improper = i1-i2-i3-i4
+          for (n = 0; n < ncreate; n++) {
+            if (created[n][0] == i1 && created[n][1] == i2) break;
+            if (created[n][0] == i2 && created[n][1] == i1) break;
+            if (created[n][0] == i1 && created[n][1] == i3) break;
+            if (created[n][0] == i3 && created[n][1] == i1) break;
+            if (created[n][0] == i1 && created[n][1] == i4) break;
+            if (created[n][0] == i4 && created[n][1] == i1) break;
+          }
+          if (n == ncreate) continue;
 
-        for (n = 0; n < ncreate; n++) {
-          if (created[n][0] == i1 && created[n][1] == i2) break;
-          if (created[n][0] == i2 && created[n][1] == i1) break;
-          if (created[n][0] == i1 && created[n][1] == i3) break;
-          if (created[n][0] == i3 && created[n][1] == i1) break;
-          if (created[n][0] == i1 && created[n][1] == i4) break;
-          if (created[n][0] == i4 && created[n][1] == i1) break;
-        }
-        if (n < ncreate) {
-          // NOTE: this is place to check atom types of i3,i2,i1,i4
+          // NOTE: this is place to check atom types of i1,i2,i3,i4
+
           if (num_improper < atom->improper_per_atom) {
             improper_type[num_improper] = itype;
             improper_atom1[num_improper] = i1;
@@ -1175,6 +1284,8 @@ void FixBondCreate::create_impropers(int m)
       }
     }
   }
+
+  atom->num_improper[m] = num_improper;
 }
 
 /* ----------------------------------------------------------------------
@@ -1384,60 +1495,44 @@ double FixBondCreate::compute_vector(int n)
 double FixBondCreate::memory_usage()
 {
   int nmax = atom->nmax;
-  double bytes = nmax * sizeof(int);
-  bytes = 2*nmax * sizeof(tagint);
-  bytes += nmax * sizeof(double);
+  double bytes = (double)nmax * sizeof(int);
+  bytes += 2*nmax * sizeof(tagint);
+  bytes += (double)nmax * sizeof(double);
   return bytes;
 }
 
-/* ---------------------------------------------------------------------- */
+/* ----------------------------------------------------------------------
+   provide graphics information to dump image to render spheres
+   at the location of atoms that were involved in a reaction
+------------------------------------------------------------------------- */
 
-void FixBondCreate::print_bb()
+int FixBondCreate::image(int *&objs, double **&parms)
 {
-  for (int i = 0; i < atom->nlocal; i++) {
-    printf("TAG " TAGINT_FORMAT ": %d nbonds: ",atom->tag[i],atom->num_bond[i]);
-    for (int j = 0; j < atom->num_bond[i]; j++) {
-      printf(" " TAGINT_FORMAT,atom->bond_atom[i][j]);
+  memory->destroy(imgobjs);
+  memory->destroy(imgparms);
+
+  int numobjs = vizatoms.size();
+  int n = 0;
+  if (numobjs > 0) {
+    memory->create(imgobjs, numobjs, "bond/create:imgobjs");
+    memory->create(imgparms, numobjs, 5, "bond/create:imgparms");
+
+    int idx;
+    const auto *const type = atom->type;
+    const auto *const *const x = atom->x;
+    for (const auto &[key, value] : vizatoms) {
+      idx = atom->map(key);
+      if (idx < 0) continue;
+      imgobjs[n] = Graphics::SPHERE;
+      imgparms[n][0] = type[idx];
+      imgparms[n][1] = x[idx][0];
+      imgparms[n][2] = x[idx][1];
+      imgparms[n][3] = x[idx][2];
+      imgparms[n][4] = 0.0;     // radius is set with fflag2 in dump image
+      ++n;
     }
-    printf("\n");
-    printf("TAG " TAGINT_FORMAT ": %d nangles: ",atom->tag[i],atom->num_angle[i]);
-    for (int j = 0; j < atom->num_angle[i]; j++) {
-      printf(" " TAGINT_FORMAT " " TAGINT_FORMAT " " TAGINT_FORMAT ",",
-             atom->angle_atom1[i][j], atom->angle_atom2[i][j],
-             atom->angle_atom3[i][j]);
-    }
-    printf("\n");
-    printf("TAG " TAGINT_FORMAT ": %d ndihedrals: ",atom->tag[i],atom->num_dihedral[i]);
-    for (int j = 0; j < atom->num_dihedral[i]; j++) {
-      printf(" " TAGINT_FORMAT " " TAGINT_FORMAT " " TAGINT_FORMAT " "
-             TAGINT_FORMAT ",", atom->dihedral_atom1[i][j],
-             atom->dihedral_atom2[i][j],atom->dihedral_atom3[i][j],
-             atom->dihedral_atom4[i][j]);
-    }
-    printf("\n");
-    printf("TAG " TAGINT_FORMAT ": %d nimpropers: ",atom->tag[i],atom->num_improper[i]);
-    for (int j = 0; j < atom->num_improper[i]; j++) {
-      printf(" " TAGINT_FORMAT " " TAGINT_FORMAT " " TAGINT_FORMAT " "
-             TAGINT_FORMAT ",",atom->improper_atom1[i][j],
-             atom->improper_atom2[i][j],atom->improper_atom3[i][j],
-             atom->improper_atom4[i][j]);
-    }
-    printf("\n");
-    printf("TAG " TAGINT_FORMAT ": %d %d %d nspecial: ",atom->tag[i],
-           atom->nspecial[i][0],atom->nspecial[i][1],atom->nspecial[i][2]);
-    for (int j = 0; j < atom->nspecial[i][2]; j++) {
-      printf(" " TAGINT_FORMAT,atom->special[i][j]);
-    }
-    printf("\n");
   }
-}
-
-/* ---------------------------------------------------------------------- */
-
-void FixBondCreate::print_copy(const char *str, tagint m,
-                              int n1, int n2, int n3, int *v)
-{
-  printf("%s " TAGINT_FORMAT ": %d %d %d nspecial: ",str,m,n1,n2,n3);
-  for (int j = 0; j < n3; j++) printf(" %d",v[j]);
-  printf("\n");
+  objs = imgobjs;
+  parms = imgparms;
+  return n;
 }

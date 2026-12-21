@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,30 +13,32 @@
 ------------------------------------------------------------------------- */
 
 #include "body_nparticle.h"
-#include <cstring>
-#include <cstdlib>
-#include "my_pool_chunk.h"
-#include "math_extra.h"
-#include "atom_vec_body.h"
+
 #include "atom.h"
-#include "force.h"
-#include "memory.h"
+#include "atom_vec_body.h"
+#include "domain.h"
 #include "error.h"
+#include "graphics.h"
+#include "math_extra.h"
+#include "math_eigen.h"
+#include "memory.h"
+#include "my_pool_chunk.h"
+
+#include <cstring>
 
 using namespace LAMMPS_NS;
 
-#define EPSILON 1.0e-7
-enum{SPHERE,LINE,TRI};           // also in DumpImage
+static constexpr double EPSILON = 1.0e-7;
 
 /* ---------------------------------------------------------------------- */
 
 BodyNparticle::BodyNparticle(LAMMPS *lmp, int narg, char **arg) :
-  Body(lmp, narg, arg), imflag(NULL), imdata(NULL)
+  Body(lmp, narg, arg), imflag(nullptr), imdata(nullptr)
 {
   if (narg != 3) error->all(FLERR,"Invalid body nparticle command");
 
-  int nmin = force->inumeric(FLERR,arg[1]);
-  int nmax = force->inumeric(FLERR,arg[2]);
+  nmin = utils::inumeric(FLERR,arg[1],false,lmp);
+  nmax = utils::inumeric(FLERR,arg[2],false,lmp);
   if (nmin <= 0 || nmin > nmax)
     error->all(FLERR,"Invalid body nparticle command");
 
@@ -97,26 +100,27 @@ int BodyNparticle::unpack_border_body(AtomVecBody::Bonus *bonus, double *buf)
 }
 
 /* ----------------------------------------------------------------------
-   populate bonus data structure with data file values
+   populate bonus data structure with data file values for one body
 ------------------------------------------------------------------------- */
 
 void BodyNparticle::data_body(int ibonus, int ninteger, int ndouble,
                               int *ifile, double *dfile)
 {
-  AtomVecBody::Bonus *bonus = &avec->bonus[ibonus];
+  auto *bonus = &avec->bonus[ibonus];
 
   // set ninteger, ndouble in bonus and allocate 2 vectors of ints, doubles
 
   if (ninteger != 1)
-    error->one(FLERR,"Incorrect # of integer values in "
-               "Bodies section of data file");
+    error->one(FLERR,"Incorrect # of integer values in Bodies section of data file");
   int nsub = ifile[0];
   if (nsub < 1)
-    error->one(FLERR,"Incorrect integer value in "
-               "Bodies section of data file");
+    error->one(FLERR,"Incorrect integer value in Bodies section of data file");
   if (ndouble != 6 + 3*nsub)
-    error->one(FLERR,"Incorrect # of floating-point values in "
-               "Bodies section of data file");
+    error->one(FLERR,"Incorrect # of floating-point values in Bodies section of data file");
+
+  if (nsub < nmin || nsub > nmax)
+    error->one(FLERR,"Body with {} sub-particles is outside the range {} to {} of its atom style",
+               nsub, nmin, nmax);
 
   bonus->ninteger = 1;
   bonus->ivalue = icp->get(bonus->iindex);
@@ -125,6 +129,10 @@ void BodyNparticle::data_body(int ibonus, int ninteger, int ndouble,
   bonus->dvalue = dcp->get(bonus->ndouble,bonus->dindex);
 
   // diagonalize inertia tensor
+  // do not sort the eigenvalues in 2d: for a planar body only the xy-block is rotated,
+  //   so the z-axis remains the 3rd principal axis and the orientation is a pure
+  //   rotation around z.  sorting would make z the 1st axis (largest moment) and
+  //   the quaternion a 90 degree tilt that leaks roundoff out of the xy-plane.
 
   double tensor[3][3];
   tensor[0][0] = dfile[0];
@@ -136,9 +144,9 @@ void BodyNparticle::data_body(int ibonus, int ninteger, int ndouble,
 
   double *inertia = bonus->inertia;
   double evectors[3][3];
-  int ierror = MathExtra::jacobi(tensor,inertia,evectors);
-  if (ierror) error->one(FLERR,
-                         "Insufficient Jacobi rotations for body nparticle");
+  int ierror = MathEigen::jacobi3(tensor,inertia,evectors,(domain->dimension == 2) ? 0 : -1);
+  if (ierror)
+    error->one(FLERR, Error::NOLASTLINE, "Insufficient Jacobi rotations for body nparticle");
 
   // if any principal moment < scaled EPSILON, set to 0.0
 
@@ -185,11 +193,99 @@ void BodyNparticle::data_body(int ibonus, int ninteger, int ndouble,
     delta[0] = dfile[j];
     delta[1] = dfile[j+1];
     delta[2] = dfile[j+2];
-    MathExtra::transpose_matvec(ex_space,ey_space,ez_space,
-                                delta,&bonus->dvalue[k]);
+    MathExtra::transpose_matvec(ex_space,ey_space,ez_space,delta,&bonus->dvalue[k]);
     j += 3;
     k += 3;
   }
+}
+
+/* ----------------------------------------------------------------------
+   pack data struct for one body into buf for writing to data file
+   if buf is nullptr, just return buffer size
+------------------------------------------------------------------------- */
+
+int BodyNparticle::pack_data_body(tagint atomID, int ibonus, double *buf)
+{
+  int m = 0;
+  double values[3],p[3][3],pdiag[3][3],ispace[3][3];
+
+  AtomVecBody::Bonus *bonus = &avec->bonus[ibonus];
+
+  double *quat = bonus->quat;
+  double *inertia = bonus->inertia;
+  int *ivalue = bonus->ivalue;
+  double *dvalue = bonus->dvalue;
+  int nsub = ivalue[0];
+
+  if (buf) {
+
+    // line 1: ID ninteger ndouble
+
+    buf[m++] = ubuf(atomID).d;
+    buf[m++] = ubuf(1).d;
+    buf[m++] = ubuf(6 + 3*nsub).d;
+
+    // line 2: single integer nsub
+
+    buf[m++] = ubuf(nsub).d;
+
+    // line 3: 6 moments of inertia
+
+    MathExtra::quat_to_mat(quat,p);
+    MathExtra::times3_diag(p,inertia,pdiag);
+    MathExtra::times3_transpose(pdiag,p,ispace);
+
+    buf[m++] = ispace[0][0];
+    buf[m++] = ispace[1][1];
+    buf[m++] = ispace[2][2];
+    buf[m++] = ispace[0][1];
+    buf[m++] = ispace[0][2];
+    buf[m++] = ispace[1][2];
+
+    // 3*nsub particle coords = displacement from COM in box frame
+
+    for (int i = 0; i < nsub; i++) {
+      MathExtra::matvec(p,&dvalue[3*i],values);
+      buf[m++] = values[0];
+      buf[m++] = values[1];
+      buf[m++] = values[2];
+    }
+
+  } else m = 3 + 1 + 6 + 3*nsub;
+
+  return m;
+}
+
+/* ----------------------------------------------------------------------
+   write info for one body to data file
+------------------------------------------------------------------------- */
+
+int BodyNparticle::write_data_body(FILE *fp, double *buf)
+{
+  int m = 0;
+
+  // atomID ninteger ndouble
+
+  utils::print(fp,"{} {} {}\n",ubuf(buf[m]).i,ubuf(buf[m+1]).i,ubuf(buf[m+2]).i);
+  m += 3;
+
+  const int nsub = (int) ubuf(buf[m++]).i;
+  utils::print(fp,"{}\n",nsub);
+
+  // inertia
+
+  utils::print(fp,"{} {} {} {} {} {}\n",
+             buf[m+0],buf[m+1],buf[m+2],buf[m+3],buf[m+4],buf[m+5]);
+  m += 6;
+
+  // nsub vertices
+
+  for (int i = 0; i < nsub; i++) {
+    utils::print(fp,"{} {} {}\n",buf[m],buf[m+1],buf[m+2]);
+    m += 3;
+  }
+
+  return m;
 }
 
 /* ----------------------------------------------------------------------
@@ -198,16 +294,13 @@ void BodyNparticle::data_body(int ibonus, int ninteger, int ndouble,
    called by Molecule class which needs single body size
 ------------------------------------------------------------------------- */
 
-double BodyNparticle::radius_body(int /*ninteger*/, int ndouble,
-                                  int *ifile, double *dfile)
+double BodyNparticle::radius_body(int /*ninteger*/, int ndouble, int *ifile, double *dfile)
 {
   int nsub = ifile[0];
   if (nsub < 1)
-    error->one(FLERR,"Incorrect integer value in "
-               "Bodies section of data file");
+    error->one(FLERR,"Incorrect integer value in Bodies section of data file");
   if (ndouble != 6 + 3*nsub)
-    error->one(FLERR,"Incorrect # of floating-point values in "
-               "Bodies section of data file");
+    error->one(FLERR,"Incorrect # of floating-point values in Bodies section of data file");
 
   // sub-particle coords are relative to body center at (0,0,0)
   // offset = 6 for sub-particle coords
@@ -271,7 +364,7 @@ int BodyNparticle::image(int ibonus, double flag1, double /*flag2*/,
   int n = bonus->ivalue[0];
 
   for (int i = 0; i < n; i++) {
-    imflag[i] = SPHERE;
+    imflag[i] = Graphics::SPHERE;
     MathExtra::quat_to_mat(bonus->quat,p);
     MathExtra::matvec(p,&bonus->dvalue[3*i],imdata[i]);
 

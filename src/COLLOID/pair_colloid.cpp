@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,8 +17,7 @@
 ------------------------------------------------------------------------- */
 
 #include "pair_colloid.h"
-#include <mpi.h>
-#include <cmath>
+
 #include "atom.h"
 #include "comm.h"
 #include "force.h"
@@ -26,12 +26,18 @@
 #include "memory.h"
 #include "error.h"
 
+#include <cmath>
+#include <cstring>
+
 using namespace LAMMPS_NS;
 using namespace MathSpecial;
 
 /* ---------------------------------------------------------------------- */
 
-PairColloid::PairColloid(LAMMPS *lmp) : Pair(lmp)
+PairColloid::PairColloid(LAMMPS *lmp) :
+    Pair(lmp), cut(nullptr), a12(nullptr), d1(nullptr), d2(nullptr), diameter(nullptr),
+    a1(nullptr), a2(nullptr), offset(nullptr), sigma(nullptr), sigma3(nullptr), sigma6(nullptr),
+    lj1(nullptr), lj2(nullptr), lj3(nullptr), lj4(nullptr), form(nullptr)
 {
   writedata = 1;
 }
@@ -40,6 +46,8 @@ PairColloid::PairColloid(LAMMPS *lmp) : Pair(lmp)
 
 PairColloid::~PairColloid()
 {
+  if (copymode) return;
+
   if (allocated) {
     memory->destroy(setflag);
     memory->destroy(cutsq);
@@ -182,6 +190,9 @@ void PairColloid::compute(int eflag, int vflag)
         if (r <= K[1])
           error->one(FLERR,"Overlapping large/large in pair colloid");
         break;
+
+      default:
+        error->one(FLERR,"Unknown colloid interaction form");
       }
 
       if (eflag) evdwl *= factor_lj;
@@ -245,7 +256,7 @@ void PairColloid::settings(int narg, char **arg)
 {
   if (narg != 1) error->all(FLERR,"Illegal pair_style command");
 
-  cut_global = force->numeric(FLERR,arg[0]);
+  cut_global = utils::numeric(FLERR,arg[0],false,lmp);
 
   // reset cutoffs that have been explicitly set
 
@@ -264,20 +275,20 @@ void PairColloid::settings(int narg, char **arg)
 void PairColloid::coeff(int narg, char **arg)
 {
   if (narg < 6 || narg > 7)
-    error->all(FLERR,"Incorrect args for pair coefficients");
+    error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
   if (!allocated) allocate();
 
   int ilo,ihi,jlo,jhi;
-  force->bounds(FLERR,arg[0],atom->ntypes,ilo,ihi);
-  force->bounds(FLERR,arg[1],atom->ntypes,jlo,jhi);
+  utils::bounds(FLERR,arg[0],1,atom->ntypes,ilo,ihi,error);
+  utils::bounds(FLERR,arg[1],1,atom->ntypes,jlo,jhi,error);
 
-  double a12_one = force->numeric(FLERR,arg[2]);
-  double sigma_one = force->numeric(FLERR,arg[3]);
-  double d1_one = force->numeric(FLERR,arg[4]);
-  double d2_one = force->numeric(FLERR,arg[5]);
+  double a12_one = utils::numeric(FLERR,arg[2],false,lmp);
+  double sigma_one = utils::numeric(FLERR,arg[3],false,lmp);
+  double d1_one = utils::numeric(FLERR,arg[4],false,lmp);
+  double d2_one = utils::numeric(FLERR,arg[5],false,lmp);
 
   double cut_one = cut_global;
-  if (narg == 7) cut_one = force->numeric(FLERR,arg[6]);
+  if (narg == 7) cut_one = utils::numeric(FLERR,arg[6],false,lmp);
 
   if (d1_one < 0.0 || d2_one < 0.0)
     error->all(FLERR,"Invalid d1 or d2 value for pair colloid coeff");
@@ -298,7 +309,7 @@ void PairColloid::coeff(int narg, char **arg)
     }
   }
 
-  if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients");
+  if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
 }
 
 /* ----------------------------------------------------------------------
@@ -394,15 +405,15 @@ void PairColloid::read_restart(FILE *fp)
 
   for (i = 1; i <= atom->ntypes; i++)
     for (j = i; j <= atom->ntypes; j++) {
-      if (comm->me == 0) fread(&setflag[i][j],sizeof(int),1,fp);
+      if (comm->me == 0) utils::sfread(FLERR,&setflag[i][j],sizeof(int),1,fp,nullptr,error);
       MPI_Bcast(&setflag[i][j],1,MPI_INT,0,world);
       if (setflag[i][j]) {
         if (comm->me == 0) {
-          fread(&a12[i][j],sizeof(double),1,fp);
-          fread(&sigma[i][j],sizeof(double),1,fp);
-          fread(&d1[i][j],sizeof(double),1,fp);
-          fread(&d2[i][j],sizeof(double),1,fp);
-          fread(&cut[i][j],sizeof(double),1,fp);
+          utils::sfread(FLERR,&a12[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&sigma[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&d1[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&d2[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&cut[i][j],sizeof(double),1,fp,nullptr,error);
         }
         MPI_Bcast(&a12[i][j],1,MPI_DOUBLE,0,world);
         MPI_Bcast(&sigma[i][j],1,MPI_DOUBLE,0,world);
@@ -432,9 +443,9 @@ void PairColloid::read_restart_settings(FILE *fp)
 {
   int me = comm->me;
   if (me == 0) {
-    fread(&cut_global,sizeof(double),1,fp);
-    fread(&offset_flag,sizeof(int),1,fp);
-    fread(&mix_flag,sizeof(int),1,fp);
+    utils::sfread(FLERR,&cut_global,sizeof(double),1,fp,nullptr,error);
+    utils::sfread(FLERR,&offset_flag,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&mix_flag,sizeof(int),1,fp,nullptr,error);
   }
   MPI_Bcast(&cut_global,1,MPI_DOUBLE,0,world);
   MPI_Bcast(&offset_flag,1,MPI_INT,0,world);
@@ -472,6 +483,7 @@ double PairColloid::single(int /*i*/, int /*j*/, int itype, int jtype, double rs
   double K[9],h[4],g[4];
   double r,r2inv,r6inv,forcelj,c1,c2,phi,fR,dUR,dUA;
 
+  phi = 0.0;
   switch (form[itype][jtype]) {
   case SMALL_SMALL:
     r2inv = 1.0/rsq;
@@ -538,4 +550,17 @@ double PairColloid::single(int /*i*/, int /*j*/, int itype, int jtype, double rs
   }
 
   return factor_lj*phi;
+}
+
+/* ---------------------------------------------------------------------- */
+
+void *PairColloid::extract(const char *str, int &dim)
+{
+  dim = 2;
+  if (strcmp(str, "a12") == 0) return (void *) a12;
+  if (strcmp(str, "sigma") == 0) return (void *) sigma;
+  if (strcmp(str, "d1") == 0) return (void *) d1;
+  if (strcmp(str, "d2") == 0) return (void *) d2;
+  if (strcmp(str, "diameter") == 0) return (void *) diameter;
+  return nullptr;
 }

@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,18 +13,20 @@
 ------------------------------------------------------------------------- */
 
 #include "compute_rigid_local.h"
-#include <cstring>
+
 #include "atom.h"
-#include "update.h"
 #include "domain.h"
+#include "error.h"
 #include "modify.h"
 #include "fix_rigid_small.h"
 #include "memory.h"
-#include "error.h"
+#include "update.h"
+
+#include <cstring>
 
 using namespace LAMMPS_NS;
 
-#define DELTA 10000
+static constexpr int DELTA = 10000;
 
 enum{ID,MOL,MASS,X,Y,Z,XU,YU,ZU,VX,VY,VZ,FX,FY,FZ,IX,IY,IZ,
      TQX,TQY,TQZ,OMEGAX,OMEGAY,OMEGAZ,ANGMOMX,ANGMOMY,ANGMOMZ,
@@ -33,16 +36,14 @@ enum{ID,MOL,MASS,X,Y,Z,XU,YU,ZU,VX,VY,VZ,FX,FY,FZ,IX,IY,IZ,
 
 ComputeRigidLocal::ComputeRigidLocal(LAMMPS *lmp, int narg, char **arg) :
   Compute(lmp, narg, arg),
-  rstyle(NULL), idrigid(NULL), fixrigid(NULL), vlocal(NULL), alocal(NULL)
+  rstyle(nullptr), idrigid(nullptr), fixrigid(nullptr), vlocal(nullptr), alocal(nullptr)
 {
   if (narg < 5) error->all(FLERR,"Illegal compute rigid/local command");
 
   local_flag = 1;
   nvalues = narg - 4;
 
-  int n = strlen(arg[3]) + 1;
-  idrigid = new char[n];
-  strcpy(idrigid,arg[3]);
+  idrigid = utils::strdup(arg[3]);
 
   rstyle = new int[nvalues];
 
@@ -88,9 +89,9 @@ ComputeRigidLocal::ComputeRigidLocal(LAMMPS *lmp, int narg, char **arg) :
   if (nvalues == 1) size_local_cols = 0;
   else size_local_cols = nvalues;
 
-ncount = nmax = 0;
-  vlocal = NULL;
-  alocal = NULL;
+  ncount = nmax = 0;
+  vlocal = nullptr;
+  alocal = nullptr;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -99,8 +100,8 @@ ComputeRigidLocal::~ComputeRigidLocal()
 {
   memory->destroy(vlocal);
   memory->destroy(alocal);
-  delete [] idrigid;
-  delete [] rstyle;
+  delete[] idrigid;
+  delete[] rstyle;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -109,16 +110,11 @@ void ComputeRigidLocal::init()
 {
   // set fixrigid
 
-  int ifix = modify->find_fix(idrigid);
-  if (ifix < 0)
-    error->all(FLERR,"FixRigidSmall ID for compute rigid/local does not exist");
-  fixrigid = (FixRigidSmall *) modify->fix[ifix];
-
-  int flag = 0;
-  if (strstr(fixrigid->style,"rigid/") == NULL) flag = 1;
-  if (strstr(fixrigid->style,"/small") == NULL) flag = 1;
-  if (flag)
-    error->all(FLERR,"Compute rigid/local does not use fix rigid/small fix");
+  auto *ifix = modify->get_fix_by_id(idrigid);
+  if (!ifix) error->all(FLERR,"FixRigidSmall ID {} for compute rigid/local does not exist", idrigid);
+  fixrigid = dynamic_cast<FixRigidSmall *>(ifix);
+  if (!fixrigid)
+    error->all(FLERR,"Fix ID {} for compute rigid/local does not point to fix rigid/small", idrigid);
 
   // do initial memory allocation so that memory_usage() is correct
 
@@ -315,6 +311,6 @@ void ComputeRigidLocal::reallocate(int n)
 
 double ComputeRigidLocal::memory_usage()
 {
-  double bytes = nmax*nvalues * sizeof(double);
+  double bytes = (double)nmax*nvalues * sizeof(double);
   return bytes;
 }

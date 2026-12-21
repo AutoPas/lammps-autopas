@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,18 +17,19 @@
 ------------------------------------------------------------------------- */
 
 #include "fix_rattle.h"
-#include <mpi.h>
-#include <cmath>
-#include <cstring>
+
 #include "atom.h"
-#include "update.h"
-#include "modify.h"
-#include "domain.h"
-#include "force.h"
 #include "comm.h"
+#include "domain.h"
+#include "error.h"
+#include "force.h"
 #include "math_extra.h"
 #include "memory.h"
-#include "error.h"
+#include "modify.h"
+#include "update.h"
+
+#include <cmath>
+#include <cstring>
 
 using namespace LAMMPS_NS;
 using namespace FixConst;
@@ -59,8 +61,8 @@ FixRattle::FixRattle(LAMMPS *lmp, int narg, char **arg) :
 
   // allocate memory for unconstrained velocity update
 
-  vp = NULL;
-  grow_arrays(atom->nmax);
+  vp = nullptr;
+  FixRattle::grow_arrays(atom->nmax);
 
   // default communication mode
   // necessary for compatibility with SHAKE
@@ -79,24 +81,23 @@ FixRattle::~FixRattle()
 {
   memory->destroy(vp);
 
+#if RATTLE_DEBUG
 
-  if (RATTLE_DEBUG) {
+  // communicate maximum distance error
 
-    // communicate maximum distance error
+  double global_derr_max, global_verr_max;
+  int npid;
 
-    double global_derr_max, global_verr_max;
-    int npid;
+  MPI_Reduce(&derr_max, &global_derr_max, 1 , MPI_DOUBLE, MPI_MAX, 0, world);
+  MPI_Reduce(&verr_max, &global_verr_max, 1 , MPI_DOUBLE, MPI_MAX, 0, world);
 
-    MPI_Reduce(&derr_max, &global_derr_max, 1 , MPI_DOUBLE, MPI_MAX, 0, world);
-    MPI_Reduce(&verr_max, &global_verr_max, 1 , MPI_DOUBLE, MPI_MAX, 0, world);
-
-    MPI_Comm_rank (world, &npid); // Find out process rank
-
-    if (npid == 0 && screen) {
-      fprintf(screen, "RATTLE: Maximum overall relative position error ( (r_ij-d_ij)/d_ij ): %.10g\n", global_derr_max);
-      fprintf(screen, "RATTLE: Maximum overall absolute velocity error (r_ij * v_ij): %.10g\n", global_verr_max);
-    }
+  if (comm->me == 0) {
+    utils::logmesg(lmp, "RATTLE: Maximum overall relative position error ( (r_ij-d_ij)/d_ij ): "
+                   "{:.10}\n", global_derr_max);
+    utils::logmesg(lmp, "RATTLE: Maximum overall absolute velocity error (r_ij * v_ij): {:.10}\n",
+                   global_verr_max);
   }
+#endif
 }
 
 /* ---------------------------------------------------------------------- */
@@ -109,7 +110,10 @@ int FixRattle::setmask()
   mask |= POST_FORCE_RESPA;
   mask |= FINAL_INTEGRATE;
   mask |= FINAL_INTEGRATE_RESPA;
-  if (RATTLE_DEBUG) mask |= END_OF_STEP;
+  mask |= MIN_POST_FORCE;
+#if RATTLE_DEBUG
+  mask |= END_OF_STEP;
+#endif
   return mask;
 }
 
@@ -119,7 +123,7 @@ int FixRattle::setmask()
 
 void FixRattle::init() {
 
-  // initialise SHAKE first
+  // initialize SHAKE first
 
   FixShake::init();
 
@@ -127,14 +131,13 @@ void FixRattle::init() {
 
   int after = 0;
   int flag = 0;
-  for (int i = 0; i < modify->nfix; i++) {
-    if (strcmp(id,modify->fix[i]->id) == 0) after = 1;
-    else if ((modify->fmask[i] & FINAL_INTEGRATE) && after) flag = 1;
+  for (const auto &ifix : modify->get_fix_list()) {
+    if (ifix == this) after = 1;
+    else if (after && (modify->get_fix_mask(ifix) & FINAL_INTEGRATE)) flag = 1;
   }
 
   if (flag && comm->me == 0)
-    error->warning(FLERR,
-                   "Fix rattle should come after all other integration fixes ");
+    error->warning(FLERR, "Fix rattle should come after all other integration fixes ");
 }
 
 /* ----------------------------------------------------------------------
@@ -155,9 +158,9 @@ void FixRattle::post_force(int vflag)
 
   // communicate the unconstrained velocities
 
-  if (nprocs > 1) {
+  if (comm->nprocs > 1) {
     comm_mode = VP;
-    comm->forward_comm_fix(this);
+    comm->forward_comm(this);
   }
 
   // correct the velocity for each molecule accordingly
@@ -187,9 +190,9 @@ void FixRattle::post_force_respa(int vflag, int ilevel, int /*iloop*/)
 
   // communicate the unconstrained velocities
 
-  if (nprocs > 1) {
+  if (comm->nprocs > 1) {
     comm_mode = VP;
-    comm->forward_comm_fix(this);
+    comm->forward_comm(this);
   }
 
   // correct the velocity for each molecule accordingly
@@ -246,9 +249,9 @@ void FixRattle::vrattle3angle(int m)
 
   // take into account periodicity
 
-  domain->minimum_image(r01);
-  domain->minimum_image(r02);
-  domain->minimum_image(r12);
+  domain->minimum_image(FLERR, r01);
+  domain->minimum_image(FLERR, r02);
+  domain->minimum_image(FLERR, r12);
 
   // v01,v02,v12 = velocity differences
 
@@ -259,13 +262,13 @@ void FixRattle::vrattle3angle(int m)
   // matrix coeffs and rhs for lamda equations
 
   if (rmass) {
-    imass[0] = 1.0/rmass[i0];
-    imass[1] = 1.0/rmass[i1];
-    imass[2] = 1.0/rmass[i2];
+    imass[0] = 1.0 / rmass[i0];
+    imass[1] = 1.0 / rmass[i1];
+    imass[2] = 1.0 / rmass[i2];
   } else {
-    imass[0] = 1.0/mass[type[i0]];
-    imass[1] = 1.0/mass[type[i1]];
-    imass[2] = 1.0/mass[type[i2]];
+    imass[0] = 1.0 / mass[type[i0]];
+    imass[1] = 1.0 / mass[type[i1]];
+    imass[2] = 1.0 / mass[type[i2]];
   }
 
   // setup matrix
@@ -321,7 +324,7 @@ void FixRattle::vrattle2(int m)
   // r01 = distance vec between atoms, with PBC
 
   MathExtra::sub3(x[i1],x[i0],r01);
-  domain->minimum_image(r01);
+  domain->minimum_image(FLERR, r01);
 
   // v01 = distance vectors for velocities
 
@@ -330,11 +333,11 @@ void FixRattle::vrattle2(int m)
   // matrix coeffs and rhs for lamda equations
 
   if (rmass) {
-    imass[0] = 1.0/rmass[i0];
-    imass[1] = 1.0/rmass[i1];
+    imass[0] = 1.0 / rmass[i0];
+    imass[1] = 1.0 / rmass[i1];
   } else {
-    imass[0] = 1.0/mass[type[i0]];
-    imass[1] = 1.0/mass[type[i1]];
+    imass[0] = 1.0 / mass[type[i0]];
+    imass[1] = 1.0 / mass[type[i1]];
   }
 
   // Lagrange multiplier: exact solution
@@ -373,8 +376,8 @@ void FixRattle::vrattle3(int m)
   MathExtra::sub3(x[i1],x[i0],r01);
   MathExtra::sub3(x[i2],x[i0],r02);
 
-  domain->minimum_image(r01);
-  domain->minimum_image(r02);
+  domain->minimum_image(FLERR, r01);
+  domain->minimum_image(FLERR, r02);
 
   // vp01,vp02 =  distance vectors between velocities
 
@@ -382,13 +385,13 @@ void FixRattle::vrattle3(int m)
   MathExtra::sub3(vp[i2],vp[i0],vp02);
 
   if (rmass) {
-    imass[0] = 1.0/rmass[i0];
-    imass[1] = 1.0/rmass[i1];
-    imass[2] = 1.0/rmass[i2];
+    imass[0] = 1.0 / rmass[i0];
+    imass[1] = 1.0 / rmass[i1];
+    imass[2] = 1.0 / rmass[i2];
   } else {
-    imass[0] = 1.0/mass[type[i0]];
-    imass[1] = 1.0/mass[type[i1]];
-    imass[2] = 1.0/mass[type[i2]];
+    imass[0] = 1.0 / mass[type[i0]];
+    imass[1] = 1.0 / mass[type[i1]];
+    imass[2] = 1.0 / mass[type[i2]];
   }
 
   // setup matrix
@@ -444,9 +447,9 @@ void FixRattle::vrattle4(int m)
   MathExtra::sub3(x[i2],x[i0],r02);
   MathExtra::sub3(x[i3],x[i0],r03);
 
-  domain->minimum_image(r01);
-  domain->minimum_image(r02);
-  domain->minimum_image(r03);
+  domain->minimum_image(FLERR, r01);
+  domain->minimum_image(FLERR, r02);
+  domain->minimum_image(FLERR, r03);
 
   // vp01,vp02,vp03 = distance vectors between velocities
 
@@ -457,15 +460,15 @@ void FixRattle::vrattle4(int m)
   // matrix coeffs and rhs for lamda equations
 
   if (rmass) {
-    imass[0] = 1.0/rmass[i0];
-    imass[1] = 1.0/rmass[i1];
-    imass[2] = 1.0/rmass[i2];
-    imass[3] = 1.0/rmass[i3];
+    imass[0] = 1.0 / rmass[i0];
+    imass[1] = 1.0 / rmass[i1];
+    imass[2] = 1.0 / rmass[i2];
+    imass[3] = 1.0 / rmass[i3];
   } else {
-    imass[0] = 1.0/mass[type[i0]];
-    imass[1] = 1.0/mass[type[i1]];
-    imass[2] = 1.0/mass[type[i2]];
-    imass[3] = 1.0/mass[type[i3]];
+    imass[0] = 1.0 / mass[type[i0]];
+    imass[1] = 1.0 / mass[type[i1]];
+    imass[2] = 1.0 / mass[type[i2]];
+    imass[3] = 1.0 / mass[type[i3]];
   }
 
   // setup matrix
@@ -601,7 +604,7 @@ void FixRattle::update_v_half_nocons()
   }
   else {
     for (int i = 0; i < nlocal; i++) {
-      dtfvinvm = dtfv/mass[type[i]];
+      dtfvinvm = dtfv / mass[type[i]];
       if (shake_flag[i]) {
         for (int k=0; k<3; k++)
           vp[i][k] = v[i][k] + dtfvinvm * f[i][k];
@@ -629,7 +632,7 @@ double FixRattle::memory_usage()
 {
   int nmax = atom->nmax;
   double bytes = FixShake::memory_usage();
-  bytes += nmax*3 * sizeof(double);
+  bytes += (double)nmax*3 * sizeof(double);
   return bytes;
 }
 
@@ -717,9 +720,9 @@ void FixRattle::unpack_forward_comm(int n, int first, double *buf)
 
 void FixRattle::shake_end_of_step(int vflag) {
 
-  if (nprocs > 1) {
+  if (comm->nprocs > 1) {
     comm_mode = V;
-    comm->forward_comm_fix(this);
+    comm->forward_comm(this);
   }
 
   comm_mode = XSHAKE;
@@ -736,7 +739,6 @@ void FixRattle::correct_coordinates(int vflag) {
   comm_mode = XSHAKE;
   FixShake::correct_coordinates(vflag);
 }
-
 
 /* ----------------------------------------------------------------------
    Remove the velocity component along any bond.
@@ -758,9 +760,9 @@ void FixRattle::correct_velocities() {
 
   // communicate the unconstrained velocities
 
-  if (nprocs > 1) {
+  if (comm->nprocs > 1) {
     comm_mode = VP;
-    comm->forward_comm_fix(this);
+    comm->forward_comm(this);
   }
 
   // correct the velocity for each molecule accordingly
@@ -768,13 +770,12 @@ void FixRattle::correct_velocities() {
   int m;
   for (int i = 0; i < nlist; i++) {
     m = list[i];
-    if      (shake_flag[m] == 2)        vrattle2(m);
-    else if (shake_flag[m] == 3)        vrattle3(m);
-    else if (shake_flag[m] == 4)        vrattle4(m);
-    else                                vrattle3angle(m);
+    if      (shake_flag[m] == 2)  vrattle2(m);
+    else if (shake_flag[m] == 3)  vrattle3(m);
+    else if (shake_flag[m] == 4)  vrattle4(m);
+    else                          vrattle3angle(m);
   }
 }
-
 
 /* ----------------------------------------------------------------------
    DEBUGGING methods
@@ -787,15 +788,15 @@ void FixRattle::correct_velocities() {
 
 void FixRattle::end_of_step()
 {
-  if (nprocs > 1) {
-       comm_mode = V;
-       comm->forward_comm_fix(this);
+  if (comm->nprocs > 1) {
+    comm_mode = V;
+    comm->forward_comm(this);
   }
-  if (!check_constraints(v, RATTLE_TEST_POS, RATTLE_TEST_VEL) && RATTLE_RAISE_ERROR) {
+#if RATTLE_RAISE_ERROR
+  if (!check_constraints(v, RATTLE_TEST_POS, RATTLE_TEST_VEL))
     error->one(FLERR, "Rattle failed ");
-  }
+#endif
 }
-
 
 /* ---------------------------------------------------------------------- */
 
@@ -806,12 +807,11 @@ bool FixRattle::check_constraints(double **v, bool checkr, bool checkv)
   int i=0;
   while (i < nlist && ret) {
     m = list[i];
-    if      (shake_flag[m] == 2)     ret =   check2(v,m,checkr,checkv);
-    else if (shake_flag[m] == 3)     ret =   check3(v,m,checkr,checkv);
-    else if (shake_flag[m] == 4)     ret =   check4(v,m,checkr,checkv);
-    else                             ret =   check3angle(v,m,checkr,checkv);
+    if      (shake_flag[m] == 2)     ret = check2(v,m,checkr,checkv);
+    else if (shake_flag[m] == 3)     ret = check3(v,m,checkr,checkv);
+    else if (shake_flag[m] == 4)     ret = check4(v,m,checkr,checkv);
+    else                             ret = check3angle(v,m,checkr,checkv);
     i++;
-    if (!RATTLE_RAISE_ERROR)         ret = true;
   }
   return ret;
 }
@@ -829,18 +829,14 @@ bool FixRattle::check2(double **v, int m, bool checkr, bool checkv)
   tagint i1 = atom->map(shake_atom[m][1]);
 
   MathExtra::sub3(x[i1],x[i0],r01);
-  domain->minimum_image(r01);
+  domain->minimum_image(FLERR, r01);
   MathExtra::sub3(v[i1],v[i0],v01);
 
-  stat = !(checkr && (fabs(sqrt(MathExtra::dot3(r01,r01)) - bond1) > tol));
-  if (!stat)
-     error->one(FLERR,"Coordinate constraints are not satisfied "
-                "up to desired tolerance ");
+  stat = !checkr || (fabs(sqrt(MathExtra::dot3(r01,r01)) - bond1) <= tol);
+  if (!stat) error->one(FLERR,"Coordinate constraints are not satisfied up to desired tolerance ");
 
-  stat = !(checkv && (fabs(MathExtra::dot3(r01,v01)) > tol));
-  if (!stat)
-     error->one(FLERR,"Velocity constraints are not satisfied "
-                "up to desired tolerance ");
+  stat = !checkv || (fabs(MathExtra::dot3(r01,v01)) <= tol);
+  if (!stat) error->one(FLERR,"Velocity constraints are not satisfied up to desired tolerance ");
   return stat;
 }
 
@@ -862,23 +858,19 @@ bool FixRattle::check3(double **v, int m, bool checkr, bool checkv)
   MathExtra::sub3(x[i1],x[i0],r01);
   MathExtra::sub3(x[i2],x[i0],r02);
 
-  domain->minimum_image(r01);
-  domain->minimum_image(r02);
+  domain->minimum_image(FLERR, r01);
+  domain->minimum_image(FLERR, r02);
 
   MathExtra::sub3(v[i1],v[i0],v01);
   MathExtra::sub3(v[i2],v[i0],v02);
 
-  stat = !(checkr && (fabs(sqrt(MathExtra::dot3(r01,r01)) - bond1) > tol ||
-                      fabs(sqrt(MathExtra::dot3(r02,r02))-bond2) > tol));
-  if (!stat)
-     error->one(FLERR,"Coordinate constraints are not satisfied "
-                "up to desired tolerance ");
+  stat = !checkr || (fabs(sqrt(MathExtra::dot3(r01,r01)) - bond1) <= tol &&
+                      fabs(sqrt(MathExtra::dot3(r02,r02))-bond2) <= tol);
+  if (!stat) error->one(FLERR,"Coordinate constraints are not satisfied up to desired tolerance ");
 
-  stat = !(checkv && (fabs(MathExtra::dot3(r01,v01)) > tol ||
-                      fabs(MathExtra::dot3(r02,v02)) > tol));
-  if (!stat)
-     error->one(FLERR,"Velocity constraints are not satisfied "
-                "up to desired tolerance ");
+  stat = !checkv || (fabs(MathExtra::dot3(r01,v01)) <= tol &&
+                      fabs(MathExtra::dot3(r02,v02)) <= tol);
+  if (!stat) error->one(FLERR,"Velocity constraints are not satisfied up to desired tolerance ");
   return stat;
 }
 
@@ -902,27 +894,23 @@ bool FixRattle::check4(double **v, int m, bool checkr, bool checkv)
   MathExtra::sub3(x[i2],x[i0],r02);
   MathExtra::sub3(x[i3],x[i0],r03);
 
-  domain->minimum_image(r01);
-  domain->minimum_image(r02);
-  domain->minimum_image(r03);
+  domain->minimum_image(FLERR, r01);
+  domain->minimum_image(FLERR, r02);
+  domain->minimum_image(FLERR, r03);
 
   MathExtra::sub3(v[i1],v[i0],v01);
   MathExtra::sub3(v[i2],v[i0],v02);
   MathExtra::sub3(v[i3],v[i0],v03);
 
-  stat = !(checkr && (fabs(sqrt(MathExtra::dot3(r01,r01)) - bond1) > tol ||
-                      fabs(sqrt(MathExtra::dot3(r02,r02))-bond2) > tol ||
-                      fabs(sqrt(MathExtra::dot3(r03,r03))-bond3) > tol));
-  if (!stat)
-     error->one(FLERR,"Coordinate constraints are not satisfied "
-                "up to desired tolerance ");
+  stat = !checkr || (fabs(sqrt(MathExtra::dot3(r01,r01)) - bond1) <= tol &&
+                      fabs(sqrt(MathExtra::dot3(r02,r02))-bond2) <= tol &&
+                      fabs(sqrt(MathExtra::dot3(r03,r03))-bond3) <= tol);
+  if (!stat) error->one(FLERR,"Coordinate constraints are not satisfied up to desired tolerance ");
 
-  stat = !(checkv && (fabs(MathExtra::dot3(r01,v01)) > tol ||
-                      fabs(MathExtra::dot3(r02,v02)) > tol ||
-                      fabs(MathExtra::dot3(r03,v03)) > tol));
-  if (!stat)
-     error->one(FLERR,"Velocity constraints are not satisfied "
-                "up to desired tolerance ");
+  stat = !checkv || (fabs(MathExtra::dot3(r01,v01)) <= tol &&
+                      fabs(MathExtra::dot3(r02,v02)) <= tol &&
+                      fabs(MathExtra::dot3(r03,v03)) <= tol);
+  if (!stat) error->one(FLERR,"Velocity constraints are not satisfied up to desired tolerance ");
   return stat;
 }
 
@@ -945,33 +933,27 @@ bool FixRattle::check3angle(double **v, int m, bool checkr, bool checkv)
   MathExtra::sub3(x[i2],x[i0],r02);
   MathExtra::sub3(x[i2],x[i1],r12);
 
-  domain->minimum_image(r01);
-  domain->minimum_image(r02);
-  domain->minimum_image(r12);
+  domain->minimum_image(FLERR, r01);
+  domain->minimum_image(FLERR, r02);
+  domain->minimum_image(FLERR, r12);
 
   MathExtra::sub3(v[i1],v[i0],v01);
   MathExtra::sub3(v[i2],v[i0],v02);
   MathExtra::sub3(v[i2],v[i1],v12);
 
-
-
   double db1 = fabs(sqrt(MathExtra::dot3(r01,r01)) - bond1);
   double db2 = fabs(sqrt(MathExtra::dot3(r02,r02))-bond2);
   double db12 = fabs(sqrt(MathExtra::dot3(r12,r12))-bond12);
 
-
-  stat = !(checkr && (db1 > tol ||
-                      db2 > tol ||
-                      db12 > tol));
+  stat = !checkr || (db1 <= tol && db2 <= tol && db12 <= tol);
 
   if (derr_max < db1/bond1)    derr_max = db1/bond1;
   if (derr_max < db2/bond2)    derr_max = db2/bond2;
   if (derr_max < db12/bond12)  derr_max = db12/bond12;
 
-
-  if (!stat && RATTLE_RAISE_ERROR)
-     error->one(FLERR,"Coordinate constraints are not satisfied "
-                "up to desired tolerance ");
+#if RATTLE_RAISE_ERROR
+  if (!stat) error->one(FLERR,"Coordinate constraints are not satisfied up to desired tolerance ");
+#endif
 
   double dv1 = fabs(MathExtra::dot3(r01,v01));
   double dv2 = fabs(MathExtra::dot3(r02,v02));
@@ -981,16 +963,10 @@ bool FixRattle::check3angle(double **v, int m, bool checkr, bool checkv)
   if (verr_max < dv2)    verr_max = dv2;
   if (verr_max < dv12)   verr_max = dv12;
 
+  stat = !checkv || (dv1 <= tol && dv2 <= tol && dv12<= tol);
 
-  stat = !(checkv && (dv1 > tol ||
-                      dv2 > tol ||
-                      dv12> tol));
-
-
-  if (!stat && RATTLE_RAISE_ERROR)
-     error->one(FLERR,"Velocity constraints are not satisfied "
-                "up to desired tolerance!");
-
-
+#if RATTLE_RAISE_ERROR
+  if (!stat) error->one(FLERR,"Velocity constraints are not satisfied up to desired tolerance!");
+#endif
   return stat;
 }

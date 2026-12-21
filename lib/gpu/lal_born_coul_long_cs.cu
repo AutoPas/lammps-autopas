@@ -11,17 +11,16 @@
 //
 //    begin                : June 2018
 //    email                : ndactrung@gmail.com
-// ***************************************************************************/
+// ***************************************************************************
 
-#ifdef NV_KERNEL
-
+#if defined(NV_KERNEL) || defined(USE_HIP)
 #include "lal_aux_fun1.h"
 #ifndef _DOUBLE_DOUBLE
-texture<float4> pos_tex;
-texture<float> q_tex;
+_texture( pos_tex,float4);
+_texture( q_tex,float);
 #else
-texture<int4,1> pos_tex;
-texture<int2> q_tex;
+_texture_2d( pos_tex,int4);
+_texture( q_tex,int2);
 #endif
 
 #else
@@ -39,9 +38,14 @@ texture<int2> q_tex;
 #define B4        (acctyp)-5.80844129e-3
 #define B5        (acctyp)1.14652755e-1
 
+// 2/sqrt(pi) with full precision for the excluded pair correction
+#define CS_EWALD_F (acctyp)1.12837916709551257389
+
+#if defined(_DOUBLE_DOUBLE) || defined(_SINGLE_DOUBLE)
 #define EPSILON (acctyp)(1.0e-20)
-#define EPS_EWALD (acctyp)(1.0e-6)
-#define EPS_EWALD_SQR (acctyp)(1.0e-12)
+#else
+#define EPSILON (numtyp)(1.0e-7)
+#endif
 
 __kernel void k_born_coul_long_cs(const __global numtyp4 *restrict x_,
                           const __global numtyp4 *restrict coeff1,
@@ -50,7 +54,7 @@ __kernel void k_born_coul_long_cs(const __global numtyp4 *restrict x_,
                           const __global numtyp *restrict sp_lj_in,
                           const __global int *dev_nbor,
                           const __global int *dev_packed,
-                          __global acctyp4 *restrict ans,
+                          __global acctyp3 *restrict ans,
                           __global acctyp *restrict engv,
                           const int eflag, const int vflag, const int inum,
                           const int nbor_pitch,
@@ -62,6 +66,9 @@ __kernel void k_born_coul_long_cs(const __global numtyp4 *restrict x_,
   atom_info(t_per_atom,ii,tid,offset);
 
   __local numtyp sp_lj[8];
+  int n_stride;
+  local_allocate_store_charge();
+
   sp_lj[0]=sp_lj_in[0];
   sp_lj[1]=sp_lj_in[1];
   sp_lj[2]=sp_lj_in[2];
@@ -71,18 +78,18 @@ __kernel void k_born_coul_long_cs(const __global numtyp4 *restrict x_,
   sp_lj[6]=sp_lj_in[6];
   sp_lj[7]=sp_lj_in[7];
 
-  acctyp energy=(acctyp)0;
-  acctyp e_coul=(acctyp)0;
-  acctyp4 f;
+  acctyp3 f;
   f.x=(acctyp)0; f.y=(acctyp)0; f.z=(acctyp)0;
-  acctyp virial[6];
-  for (int i=0; i<6; i++)
-    virial[i]=(acctyp)0;
+  acctyp energy, e_coul, virial[6];
+  if (EVFLAG) {
+    energy=(acctyp)0;
+    e_coul=(acctyp)0;
+    for (int i=0; i<6; i++) virial[i]=(acctyp)0;
+  }
 
   if (ii<inum) {
     int nbor, nbor_end;
     int i, numj;
-    __local int n_stride;
     nbor_info(dev_nbor,dev_packed,nbor_pitch,t_per_atom,ii,offset,i,numj,
               n_stride,nbor_end,nbor);
 
@@ -91,11 +98,12 @@ __kernel void k_born_coul_long_cs(const __global numtyp4 *restrict x_,
     int itype=ix.w;
 
     for ( ; nbor<nbor_end; nbor+=n_stride) {
+      ucl_prefetch(dev_packed+nbor+n_stride);
       int j=dev_packed[nbor];
 
       numtyp factor_lj, factor_coul;
       factor_lj = sp_lj[sbmask(j)];
-      factor_coul = sp_lj[sbmask(j)+4];
+      factor_coul = (numtyp)1.0-sp_lj[sbmask(j)+4];
       j &= NEIGHMASK;
 
       numtyp4 jx; fetch4(jx,j,pos_tex); //x_[j];
@@ -105,34 +113,34 @@ __kernel void k_born_coul_long_cs(const __global numtyp4 *restrict x_,
       numtyp delx = ix.x-jx.x;
       numtyp dely = ix.y-jx.y;
       numtyp delz = ix.z-jx.z;
-      numtyp rsq = delx*delx+dely*dely+delz*delz;
+      acctyp rsq = delx*delx+dely*dely+delz*delz;
 
       int mtype=itype*lj_types+jtype;
-      if (rsq<cutsq_sigma[mtype].x) { // cutsq 
-        numtyp forcecoul,forceborn,force,r6inv,prefactor,_erfc,rexp;
+      if (rsq<cutsq_sigma[mtype].x) { // cutsq
+        numtyp forceborn;
+        acctyp forcecoul,_erfc,prefactor,r6inv,rexp,force;
 
         rsq += EPSILON; // Add Epsilon for case: r = 0; Interaction must be removed by special bond;
-        numtyp r2inv = ucl_recip(rsq);
+        acctyp r2inv = (acctyp)1.0/rsq;
 
         if (rsq < cut_coulsq) {
-          numtyp r = ucl_sqrt(rsq);
-          fetch(prefactor,j,q_tex);
-          prefactor *= qqrd2e * qtmp;
-          if (factor_coul<(numtyp)1.0) {
-            numtyp grij = g_ewald * (r+EPS_EWALD);
-            numtyp expm2 = ucl_exp(-grij*grij);
-            acctyp t = ucl_recip((numtyp)1.0 + CS_EWALD_P*grij);
-            numtyp u = (numtyp)1.0 - t;
-            _erfc = t * ((numtyp)1.0 + u*(B0+u*(B1+u*(B2+u*(B3+u*(B4+u*B5)))))) * expm2;
-            prefactor /= (r+EPS_EWALD);
-            forcecoul = prefactor * (_erfc + EWALD_F*grij*expm2 - ((numtyp)1.0-factor_coul));
-            // Additionally r2inv needs to be accordingly modified since the later
-            // scaling of the overall force shall be consistent
-            r2inv = ucl_recip(rsq + EPS_EWALD_SQR);
+          acctyp r = ucl_sqrt((numtyp)rsq);
+          numtyp qj;
+          fetch(qj,j,q_tex);
+          prefactor = qqrd2e * qj*qtmp;
+
+          if (factor_coul > (acctyp)0) {
+            // for excluded pairs the correction nearly cancels the Ewald term: use erf()
+            // _erfc holds erfc - factor_coul
+            acctyp grij = g_ewald * r;
+            acctyp expm2 = exp(-grij*grij);
+            _erfc = (acctyp)1.0 - factor_coul - erf(grij);
+            prefactor /= r;
+            forcecoul = prefactor * (_erfc + CS_EWALD_F*grij*expm2);
           } else {
             numtyp grij = g_ewald * r;
             numtyp expm2 = ucl_exp(-grij*grij);
-            acctyp t = ucl_recip((numtyp)1.0 + CS_EWALD_P*grij);
+            acctyp t = (acctyp)1.0/((numtyp)1.0 + CS_EWALD_P*grij);
             numtyp u = (numtyp)1.0 - t;
             _erfc = t * ((numtyp)1.0 + u*(B0+u*(B1+u*(B2+u*(B3+u*(B4+u*B5)))))) * expm2;
             prefactor /= r;
@@ -141,7 +149,7 @@ __kernel void k_born_coul_long_cs(const __global numtyp4 *restrict x_,
         } else forcecoul = (numtyp)0.0;
 
         if (rsq < cutsq_sigma[mtype].y) { // cut_ljsq
-          numtyp r = ucl_sqrt(rsq);
+          numtyp r = ucl_sqrt((numtyp)rsq);
           rexp = ucl_exp((cutsq_sigma[mtype].z-r)*coeff1[mtype].x);
           r6inv = r2inv*r2inv*r2inv;
           forceborn = (coeff1[mtype].y*r*rexp - coeff1[mtype].z*r6inv
@@ -154,11 +162,9 @@ __kernel void k_born_coul_long_cs(const __global numtyp4 *restrict x_,
         f.y+=dely*force;
         f.z+=delz*force;
 
-        if (eflag>0) {
+        if (EVFLAG && eflag) {
           if (rsq < cut_coulsq) {
-            numtyp e = prefactor*_erfc;
-            if (factor_coul<(numtyp)1.0) e -= ((numtyp)1.0-factor_coul)*prefactor;
-            e_coul += e;
+            e_coul += prefactor*_erfc;
           }
           if (rsq < cutsq_sigma[mtype].y) {
             numtyp e=coeff2[mtype].x*rexp - coeff2[mtype].y*r6inv
@@ -166,7 +172,7 @@ __kernel void k_born_coul_long_cs(const __global numtyp4 *restrict x_,
             energy+=factor_lj*(e-coeff2[mtype].w);
           }
         }
-        if (vflag>0) {
+        if (EVFLAG && vflag) {
           virial[0] += delx*delx*force;
           virial[1] += dely*dely*force;
           virial[2] += delz*delz*force;
@@ -177,9 +183,9 @@ __kernel void k_born_coul_long_cs(const __global numtyp4 *restrict x_,
       }
 
     } // for nbor
-    store_answers_q(f,energy,e_coul,virial,ii,inum,tid,t_per_atom,offset,eflag,
-                    vflag,ans,engv);
   } // if ii
+  store_answers_q(f,energy,e_coul,virial,ii,inum,tid,t_per_atom,offset,eflag,
+                  vflag,ans,engv);
 }
 
 __kernel void k_born_coul_long_cs_fast(const __global numtyp4 *restrict x_,
@@ -188,7 +194,7 @@ __kernel void k_born_coul_long_cs_fast(const __global numtyp4 *restrict x_,
                                const __global numtyp *restrict sp_lj_in,
                                const __global int *dev_nbor,
                                const __global int *dev_packed,
-                               __global acctyp4 *restrict ans,
+                               __global acctyp3 *restrict ans,
                                __global acctyp *restrict engv,
                                const int eflag, const int vflag, const int inum,
                                const int nbor_pitch,
@@ -202,28 +208,31 @@ __kernel void k_born_coul_long_cs_fast(const __global numtyp4 *restrict x_,
   __local numtyp4 coeff1[MAX_SHARED_TYPES*MAX_SHARED_TYPES];
   __local numtyp4 coeff2[MAX_SHARED_TYPES*MAX_SHARED_TYPES];
   __local numtyp sp_lj[8];
+  int n_stride;
+  local_allocate_store_charge();
+
   if (tid<8)
     sp_lj[tid]=sp_lj_in[tid];
   if (tid<MAX_SHARED_TYPES*MAX_SHARED_TYPES) {
     coeff1[tid]=coeff1_in[tid];
-    if (eflag>0)
+    if (EVFLAG && eflag)
       coeff2[tid]=coeff2_in[tid];
   }
 
-  acctyp energy=(acctyp)0;
-  acctyp e_coul=(acctyp)0;
-  acctyp4 f;
+  acctyp3 f;
   f.x=(acctyp)0; f.y=(acctyp)0; f.z=(acctyp)0;
-  acctyp virial[6];
-  for (int i=0; i<6; i++)
-    virial[i]=(acctyp)0;
+  acctyp energy, e_coul, virial[6];
+  if (EVFLAG) {
+    energy=(acctyp)0;
+    e_coul=(acctyp)0;
+    for (int i=0; i<6; i++) virial[i]=(acctyp)0;
+  }
 
   __syncthreads();
 
   if (ii<inum) {
     int nbor, nbor_end;
     int i, numj;
-    __local int n_stride;
     nbor_info(dev_nbor,dev_packed,nbor_pitch,t_per_atom,ii,offset,i,numj,
               n_stride,nbor_end,nbor);
 
@@ -233,11 +242,11 @@ __kernel void k_born_coul_long_cs_fast(const __global numtyp4 *restrict x_,
     int itype=fast_mul((int)MAX_SHARED_TYPES,iw);
 
     for ( ; nbor<nbor_end; nbor+=n_stride) {
+      ucl_prefetch(dev_packed+nbor+n_stride);
       int j=dev_packed[nbor];
-
-      numtyp factor_lj, factor_coul;
+      acctyp factor_lj, factor_coul;
       factor_lj = sp_lj[sbmask(j)];
-      factor_coul = sp_lj[sbmask(j)+4];
+      factor_coul = (acctyp)1.0-sp_lj[sbmask(j)+4];
       j &= NEIGHMASK;
 
       numtyp4 jx; fetch4(jx,j,pos_tex); //x_[j];
@@ -247,42 +256,45 @@ __kernel void k_born_coul_long_cs_fast(const __global numtyp4 *restrict x_,
       numtyp delx = ix.x-jx.x;
       numtyp dely = ix.y-jx.y;
       numtyp delz = ix.z-jx.z;
-      numtyp rsq = delx*delx+dely*dely+delz*delz;
+      acctyp rsq = delx*delx+dely*dely+delz*delz;
 
-      if (rsq<cutsq_sigma[mtype].x) { // cutsq 
-        numtyp forcecoul,forceborn,force,r6inv,prefactor,_erfc,rexp;
+      if (rsq<cutsq_sigma[mtype].x) { // cutsq
+        numtyp forceborn;
+        acctyp forcecoul,_erfc,prefactor,r6inv,rexp,force;
 
         rsq += EPSILON; // Add Epsilon for case: r = 0; Interaction must be removed by special bond;
-        numtyp r2inv = ucl_recip(rsq);
+        acctyp r2inv = (acctyp)1.0/rsq;
 
         if (rsq < cut_coulsq) {
-          numtyp r = ucl_sqrt(rsq);
-          fetch(prefactor,j,q_tex);
-          prefactor *= qqrd2e * qtmp;
-          if (factor_coul<(numtyp)1.0) {
-            numtyp grij = g_ewald * (r+EPS_EWALD);
-            numtyp expm2 = ucl_exp(-grij*grij);
-            acctyp t = ucl_recip((numtyp)1.0 + CS_EWALD_P*grij);
-            numtyp u = (numtyp)1.0 - t;
-            _erfc = t * ((numtyp)1.0 + u*(B0+u*(B1+u*(B2+u*(B3+u*(B4+u*B5)))))) * expm2;
-            prefactor /= (r+EPS_EWALD);
-            forcecoul = prefactor * (_erfc + EWALD_F*grij*expm2 - ((numtyp)1.0-factor_coul));
-            // Additionally r2inv needs to be accordingly modified since the later
-            // scaling of the overall force shall be consistent
-            r2inv = ucl_recip(rsq + EPS_EWALD_SQR);
-          } else {
+          acctyp r = ucl_sqrt((numtyp)rsq);
+          numtyp qj;
+          fetch(qj,j,q_tex);
+          prefactor = qqrd2e * qj*qtmp;
+
+          if (factor_coul > (acctyp)0) {
+            // for excluded pairs the correction nearly cancels the Ewald term: use erf()
+            // _erfc holds erfc - factor_coul
+            acctyp grij = g_ewald * r;
+            acctyp expm2 = exp(-grij*grij);
+            _erfc = (acctyp)1.0 - factor_coul - erf(grij);
+            prefactor /= r;
+            forcecoul = prefactor * (_erfc + CS_EWALD_F*grij*expm2);
+          }
+
+          else {
             numtyp grij = g_ewald * r;
             numtyp expm2 = ucl_exp(-grij*grij);
-            acctyp t = ucl_recip((numtyp)1.0 + CS_EWALD_P*grij);
+            numtyp t = (acctyp)1.0/((numtyp)1.0 + CS_EWALD_P*grij);
             numtyp u = (numtyp)1.0 - t;
             _erfc = t * ((numtyp)1.0 + u*(B0+u*(B1+u*(B2+u*(B3+u*(B4+u*B5)))))) * expm2;
             prefactor /= r;
             forcecoul = prefactor*(_erfc + EWALD_F*grij*expm2);
           }
+
         } else forcecoul = (numtyp)0.0;
 
         if (rsq < cutsq_sigma[mtype].y) { // cut_ljsq
-          numtyp r = ucl_sqrt(rsq);
+          numtyp r = ucl_sqrt((numtyp)rsq);
           rexp = ucl_exp((cutsq_sigma[mtype].z-r)*coeff1[mtype].x);
           r6inv = r2inv*r2inv*r2inv;
           forceborn = (coeff1[mtype].y*r*rexp - coeff1[mtype].z*r6inv
@@ -295,11 +307,9 @@ __kernel void k_born_coul_long_cs_fast(const __global numtyp4 *restrict x_,
         f.y+=dely*force;
         f.z+=delz*force;
 
-        if (eflag>0) {
+        if (EVFLAG && eflag) {
           if (rsq < cut_coulsq) {
-            numtyp e = prefactor*_erfc;
-            if (factor_coul<(numtyp)1.0) e -= ((numtyp)1.0-factor_coul)*prefactor;
-            e_coul += e;
+            e_coul += prefactor*_erfc;
           }
           if (rsq < cutsq_sigma[mtype].y) {
             numtyp e=coeff2[mtype].x*rexp - coeff2[mtype].y*r6inv
@@ -307,7 +317,7 @@ __kernel void k_born_coul_long_cs_fast(const __global numtyp4 *restrict x_,
             energy+=factor_lj*(e-coeff2[mtype].w);
           }
         }
-        if (vflag>0) {
+        if (EVFLAG && vflag) {
           virial[0] += delx*delx*force;
           virial[1] += dely*dely*force;
           virial[2] += delz*delz*force;
@@ -318,8 +328,8 @@ __kernel void k_born_coul_long_cs_fast(const __global numtyp4 *restrict x_,
       }
 
     } // for nbor
-    store_answers_q(f,energy,e_coul,virial,ii,inum,tid,t_per_atom,offset,eflag,
-                    vflag,ans,engv);
   } // if ii
+  store_answers_q(f,energy,e_coul,virial,ii,inum,tid,t_per_atom,offset,eflag,
+                  vflag,ans,engv);
 }
 

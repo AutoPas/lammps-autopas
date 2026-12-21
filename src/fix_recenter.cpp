@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,18 +17,19 @@
 ------------------------------------------------------------------------- */
 
 #include "fix_recenter.h"
-#include <cmath>
-#include <cstring>
+
 #include "atom.h"
-#include "group.h"
-#include "update.h"
+#include "comm.h"
 #include "domain.h"
+#include "error.h"
+#include "group.h"
 #include "lattice.h"
 #include "modify.h"
-#include "comm.h"
 #include "respa.h"
-#include "error.h"
-#include "force.h"
+#include "update.h"
+
+#include <cmath>
+#include <cstring>
 
 using namespace LAMMPS_NS;
 using namespace FixConst;
@@ -39,7 +41,7 @@ enum{BOX,LATTICE,FRACTION};
 FixRecenter::FixRecenter(LAMMPS *lmp, int narg, char **arg) :
   Fix(lmp, narg, arg)
 {
-  if (narg < 6) error->all(FLERR,"Illegal fix recenter command");
+  if (narg < 6) utils::missing_cmd_args(FLERR,"fix recenter", error);
 
   xcom = ycom = zcom = 0.0;
   xflag = yflag = zflag = 1;
@@ -56,13 +58,13 @@ FixRecenter::FixRecenter(LAMMPS *lmp, int narg, char **arg) :
 
   if (strcmp(arg[3],"NULL") == 0) xflag = 0;
   else if (strcmp(arg[3],"INIT") == 0) xinitflag = 1;
-  else xcom = force->numeric(FLERR,arg[3]);
+  else xcom = utils::numeric(FLERR,arg[3],false,lmp);
   if (strcmp(arg[4],"NULL") == 0) yflag = 0;
   else if (strcmp(arg[4],"INIT") == 0) yinitflag = 1;
-  else ycom = force->numeric(FLERR,arg[4]);
+  else ycom = utils::numeric(FLERR,arg[4],false,lmp);
   if (strcmp(arg[5],"NULL") == 0) zflag = 0;
   else if (strcmp(arg[5],"INIT") == 0) zinitflag = 1;
-  else zcom = force->numeric(FLERR,arg[5]);
+  else zcom = utils::numeric(FLERR,arg[5],false,lmp);
 
   // optional args
 
@@ -72,17 +74,15 @@ FixRecenter::FixRecenter(LAMMPS *lmp, int narg, char **arg) :
   int iarg = 6;
   while (iarg < narg) {
     if (strcmp(arg[iarg],"shift") == 0) {
-      int igroup2 = group->find(arg[iarg+1]);
-      if (igroup2 < 0) error->all(FLERR,"Could not find fix recenter group ID");
-      group2bit = group->bitmask[igroup2];
+      group2bit = group->get_bitmask_by_id(FLERR, arg[iarg+1], "fix recenter");
       iarg += 2;
     } else if (strcmp(arg[iarg],"units") == 0) {
       if (strcmp(arg[iarg+1],"box") == 0) scaleflag = BOX;
       else if (strcmp(arg[iarg+1],"lattice") == 0) scaleflag = LATTICE;
       else if (strcmp(arg[iarg+1],"fraction") == 0) scaleflag = FRACTION;
-      else error->all(FLERR,"Illegal fix recenter command");
+      else error->all(FLERR,"Unknown fix recenter units argument {}", arg[iarg+1]);
       iarg += 2;
-    } else error->all(FLERR,"Illegal fix recenter command");
+    } else error->all(FLERR,"Unknown fix recenter keyword {}", arg[iarg]);
   }
 
   // scale xcom,ycom,zcom
@@ -101,8 +101,7 @@ FixRecenter::FixRecenter(LAMMPS *lmp, int narg, char **arg) :
 
   // cannot have 0 atoms in group
 
-  if (group->count(igroup) == 0)
-    error->all(FLERR,"Fix recenter group has no atoms");
+  if (group->count(igroup) == 0) error->all(FLERR,"Fix recenter group {} has no atoms", arg[1]);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -123,13 +122,12 @@ void FixRecenter::init()
 
   int after = 0;
   int flag = 0;
-  for (int i = 0; i < modify->nfix; i++) {
-    if (strcmp(id,modify->fix[i]->id) == 0) after = 1;
-    else if ((modify->fmask[i] & INITIAL_INTEGRATE) && after) flag = 1;
+  for (const auto &ifix : modify->get_fix_list()) {
+    if (strcmp(id, ifix->id) == 0) after = 1;
+    else if ((modify->get_fix_mask(ifix) & INITIAL_INTEGRATE) && after) flag = 1;
   }
   if (flag && comm->me == 0)
-    error->warning(FLERR,"Fix recenter should come after all other "
-                   "integration fixes");
+    error->warning(FLERR,"Fix recenter should come after all other integration fixes");
 
   masstotal = group->mass(igroup);
 
@@ -143,8 +141,8 @@ void FixRecenter::init()
     zinit = xcm[2];
   }
 
-  if (strstr(update->integrate_style,"respa"))
-    nlevels_respa = ((Respa *) update->integrate)->nlevels;
+  if (utils::strmatch(update->integrate_style,"^respa"))
+    nlevels_respa = (dynamic_cast<Respa *>(update->integrate))->nlevels;
 }
 
 /* ---------------------------------------------------------------------- */

@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,9 +12,9 @@
 ------------------------------------------------------------------------- */
 
 #ifdef PAIR_CLASS
-
-PairStyle(lj/expand/gpu,PairLJExpandGPU)
-
+// clang-format off
+PairStyle(lj/expand/gpu,PairLJExpandGPU);
+// clang-format on
 #else
 
 #ifndef LMP_PAIR_LJE_LIGHT_GPU_H
@@ -27,33 +27,19 @@ namespace LAMMPS_NS {
 class PairLJExpandGPU : public PairLJExpand {
  public:
   PairLJExpandGPU(LAMMPS *lmp);
-  ~PairLJExpandGPU();
-  void cpu_compute(int, int, int, int, int *, int *, int **);
-  void compute(int, int);
-  void init_style();
-  void reinit();
-  double memory_usage();
+  ~PairLJExpandGPU() override;
+  void compute(int, int) override;
+  void init_style() override;
+  double init_one(int, int) override;
+  double memory_usage() override;
 
- enum { GPU_FORCE, GPU_NEIGH, GPU_HYB_NEIGH };
+  enum { GPU_FORCE, GPU_NEIGH, GPU_HYB_NEIGH };
 
  private:
   int gpu_mode;
-  double cpu_time;
+  bool update_coeffs;    // per-type parameters changed since the last copy to the GPU
 };
 
-}
+}    // namespace LAMMPS_NS
 #endif
 #endif
-
-/* ERROR/WARNING messages:
-
-E: Insufficient memory on accelerator
-
-There is insufficient memory on one of the devices specified for the gpu
-package
-
-E: Cannot use newton pair with lj/expand/gpu pair style
-
-Self-explanatory.
-
-*/

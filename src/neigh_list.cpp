@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,17 +13,19 @@
 ------------------------------------------------------------------------- */
 
 #include "neigh_list.h"
-#include "my_page.h"    // IWYU pragma: keep
+
 #include "atom.h"
 #include "comm.h"
+#include "memory.h"
+#include "my_page.h"    // IWYU pragma: keep
 #include "neighbor.h"
 #include "neigh_request.h"
-#include "my_page.h"
-#include "memory.h"
+
+#include <cstring>
 
 using namespace LAMMPS_NS;
 
-#define PGDELTA 1
+static constexpr int PGDELTA = 1;
 
 /* ---------------------------------------------------------------------- */
 
@@ -33,9 +36,9 @@ NeighList::NeighList(LAMMPS *lmp) : Pointers(lmp)
   maxatom = 0;
 
   inum = gnum = 0;
-  ilist = NULL;
-  numneigh = NULL;
-  firstneigh = NULL;
+  ilist = nullptr;
+  numneigh = nullptr;
+  firstneigh = nullptr;
 
   // defaults, but may be reset by post_constructor()
 
@@ -47,44 +50,49 @@ NeighList::NeighList(LAMMPS *lmp) : Pointers(lmp)
   respamiddle = 0;
   respainner = 0;
   copy = 0;
+  trim = 0;
   copymode = 0;
 
   // ptrs
 
-  iskip = NULL;
-  ijskip = NULL;
+  iskip = nullptr;
+  ijskip = nullptr;
 
-  listcopy = NULL;
-  listskip = NULL;
-  listfull = NULL;
+  listcopy = nullptr;
+  listskip = nullptr;
+  listfull = nullptr;
 
-  fix_bond = NULL;
+  fix_bond = nullptr;
 
-  ipage = NULL;
+  ipage = nullptr;
 
   // extra rRESPA lists
 
   inum_inner = gnum_inner = 0;
-  ilist_inner = NULL;
-  numneigh_inner = NULL;
-  firstneigh_inner = NULL;
+  ilist_inner = nullptr;
+  numneigh_inner = nullptr;
+  firstneigh_inner = nullptr;
 
   inum_middle = gnum_middle = 0;
-  ilist_middle = NULL;
-  numneigh_middle = NULL;
-  firstneigh_middle = NULL;
+  ilist_middle = nullptr;
+  numneigh_middle = nullptr;
+  firstneigh_middle = nullptr;
 
-  ipage_inner = NULL;
-  ipage_middle = NULL;
+  ipage_inner = nullptr;
+  ipage_middle = nullptr;
 
   // Kokkos package
 
   kokkos = 0;
+  kk2cpu = 0;
   execution_space = Host;
 
-  // USER-DPD package
+  // DPD-REACT package
 
-  np = NULL;
+  np = nullptr;
+
+  requestor = nullptr;
+  requestor_type = NeighList::NONE;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -92,7 +100,8 @@ NeighList::NeighList(LAMMPS *lmp) : Pointers(lmp)
 NeighList::~NeighList()
 {
   if (copymode) return;
-  if (!copy) {
+
+  if (!copy || trim || kk2cpu) {
     memory->destroy(ilist);
     memory->destroy(numneigh);
     memory->sfree(firstneigh);
@@ -139,20 +148,28 @@ void NeighList::post_constructor(NeighRequest *nq)
   respamiddle = nq->respamiddle;
   respainner = nq->respainner;
   copy = nq->copy;
+  trim = nq->trim;
+  id = nq->id;
+  molskip = nq->molskip;
 
-  if (nq->copy)
+  if (nq->copy) {
     listcopy = neighbor->lists[nq->copylist];
+    if (listcopy->kokkos && !this->kokkos)
+      kk2cpu = 1;
+  }
 
   if (nq->skip) {
     listskip = neighbor->lists[nq->skiplist];
-    int ntypes = atom->ntypes;
-    iskip = new int[ntypes+1];
-    memory->create(ijskip,ntypes+1,ntypes+1,"neigh_list:ijskip");
-    int i,j;
-    for (i = 1; i <= ntypes; i++) iskip[i] = nq->iskip[i];
-    for (i = 1; i <= ntypes; i++)
-      for (j = 1; j <= ntypes; j++)
-        ijskip[i][j] = nq->ijskip[i][j];
+    if (!molskip) {
+      int ntypes = atom->ntypes;
+      iskip = new int[ntypes+1];
+      memory->create(ijskip,ntypes+1,ntypes+1,"neigh_list:ijskip");
+      int i,j;
+      for (i = 1; i <= ntypes; i++) iskip[i] = nq->iskip[i];
+      for (i = 1; i <= ntypes; i++)
+        for (j = 1; j <= ntypes; j++)
+          ijskip[i][j] = nq->ijskip[i][j];
+    }
   }
 
   if (nq->halffull)
@@ -214,6 +231,9 @@ void NeighList::grow(int nlocal, int nall)
   memory->create(numneigh,maxatom,"neighlist:numneigh");
   firstneigh = (int **) memory->smalloc(maxatom*sizeof(int *),
                                         "neighlist:firstneigh");
+  memset(ilist,0,maxatom*sizeof(int));
+  memset(numneigh,0,maxatom*sizeof(int));
+  memset(firstneigh,0,maxatom*sizeof(int *));
 
   if (respainner) {
     memory->destroy(ilist_inner);
@@ -223,6 +243,9 @@ void NeighList::grow(int nlocal, int nall)
     memory->create(numneigh_inner,maxatom,"neighlist:numneigh_inner");
     firstneigh_inner = (int **) memory->smalloc(maxatom*sizeof(int *),
                                                 "neighlist:firstneigh_inner");
+    memset(ilist_inner,0,maxatom*sizeof(int));
+    memset(numneigh_inner,0,maxatom*sizeof(int));
+    memset(firstneigh_inner,0,maxatom*sizeof(int *));
   }
 
   if (respamiddle) {
@@ -233,6 +256,9 @@ void NeighList::grow(int nlocal, int nall)
     memory->create(numneigh_middle,maxatom,"neighlist:numneigh_middle");
     firstneigh_middle = (int **) memory->smalloc(maxatom*sizeof(int *),
                                                  "neighlist:firstneigh_middle");
+    memset(ilist_middle,0,maxatom*sizeof(int));
+    memset(numneigh_middle,0,maxatom*sizeof(int));
+    memset(firstneigh_middle,0,maxatom*sizeof(int *));
   }
 }
 
@@ -277,6 +303,8 @@ void NeighList::print_attributes()
   printf("  %d = skip flag\n",rq->skip);
   printf("  %d = off2on\n",rq->off2on);
   printf("  %d = copy flag\n",rq->copy);
+  printf("  %d = trim flag\n",rq->trim);
+  printf("  %d = kk2cpu flag\n",kk2cpu);
   printf("  %d = half/full\n",rq->halffull);
   printf("\n");
 }
@@ -287,12 +315,12 @@ void NeighList::print_attributes()
    if stencilflag = 0, maxstencil * maxstencil_multi will also be 0
 ------------------------------------------------------------------------- */
 
-bigint NeighList::memory_usage()
+double NeighList::memory_usage()
 {
-  bigint bytes = 0;
+  double bytes = 0;
   bytes += memory->usage(ilist,maxatom);
   bytes += memory->usage(numneigh,maxatom);
-  bytes += maxatom * sizeof(int *);
+  bytes += (double)maxatom * sizeof(int *);
 
   int nmypage = comm->nthreads;
 
@@ -304,7 +332,7 @@ bigint NeighList::memory_usage()
   if (respainner) {
     bytes += memory->usage(ilist_inner,maxatom);
     bytes += memory->usage(numneigh_inner,maxatom);
-    bytes += maxatom * sizeof(int *);
+    bytes += (double)maxatom * sizeof(int *);
     if (ipage_inner) {
       for (int i = 0; i < nmypage; i++)
         bytes += ipage_inner[i].size();
@@ -314,7 +342,7 @@ bigint NeighList::memory_usage()
   if (respamiddle) {
     bytes += memory->usage(ilist_middle,maxatom);
     bytes += memory->usage(numneigh_middle,maxatom);
-    bytes += maxatom * sizeof(int *);
+    bytes += (double)maxatom * sizeof(int *);
     if (ipage_middle) {
       for (int i = 0; i < nmypage; i++)
         bytes += ipage_middle[i].size();

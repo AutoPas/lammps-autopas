@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,24 +17,25 @@
 ------------------------------------------------------------------------- */
 
 #include "pair_table_rx_kokkos.h"
-#include <mpi.h>
-#include <cmath>
-#include <cstring>
-#include "kokkos.h"
+
 #include "atom.h"
-#include "force.h"
+#include "atom_masks.h"
 #include "comm.h"
-#include "neighbor.h"
+#include "error.h"
+#include "fix.h"
+#include "force.h"
+#include "info.h"
+#include "kokkos.h"
+#include "kokkos_few.h"
+#include "memory_kokkos.h"
+#include "modify.h"
 #include "neigh_list.h"
 #include "neigh_request.h"
-#include "memory_kokkos.h"
-#include "error.h"
-#include "atom_masks.h"
-#include "fix.h"
-#include "kokkos_few.h"
-#include "kokkos.h"
-#include "modify.h"
+#include "neighbor.h"
+
 #include <cassert>
+#include <cmath>
+#include <cstring>
 
 using namespace LAMMPS_NS;
 
@@ -48,80 +50,97 @@ enum{NONE,RLINEAR,RSQ,BMP};
 #define OneFluidValue (-1)
 #define isOneFluid(_site_) ( (_site_) == OneFluidValue )
 
+namespace {
 template<class DeviceType>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 void getMixingWeights(
-    typename ArrayTypes<DeviceType>::t_float_2d_randomread dvector,
-    int nspecies,
+    typename ArrayTypes<DeviceType>::t_kkfloat_2d_randomread dvector,
+    typename ArrayTypes<DeviceType>::t_int_1d species_ind_to_atom_prop_ind,
+    typename ArrayTypes<DeviceType>::t_int_1d species_ind_to_atom_prop_ind_old,
     int isite1, int isite2,
     bool fractionalWeighting,
     int id,
-    double &mixWtSite1old, double &mixWtSite2old,
-    double &mixWtSite1, double &mixWtSite2) {
-  double fractionOFAold, fractionOFA;
-  double fractionOld1, fraction1;
-  double fractionOld2, fraction2;
-  double nMoleculesOFAold, nMoleculesOFA;
-  double nMoleculesOld1, nMolecules1;
-  double nMoleculesOld2, nMolecules2;
-  double nTotal, nTotalOld;
+    KK_FLOAT &mixWtSite1old, KK_FLOAT &mixWtSite2old,
+    KK_FLOAT &mixWtSite1, KK_FLOAT &mixWtSite2) {
+
+  KK_FLOAT fractionOFAold, fractionOFA;
+  KK_FLOAT fractionOld1, fraction1;
+  KK_FLOAT fractionOld2, fraction2;
+  KK_FLOAT nMoleculesOFAold, nMoleculesOFA;
+  KK_FLOAT nMoleculesOld1, nMolecules1;
+  KK_FLOAT nMoleculesOld2, nMolecules2;
+  KK_FLOAT nTotal, nTotalOld;
+
+  int nspecies = species_ind_to_atom_prop_ind.extent_int(0);
 
   nTotal = 0.0;
   nTotalOld = 0.0;
   assert(id >= 0);
-  assert(id < dvector.extent(1));
-  for (int ispecies = 0; ispecies < nspecies; ++ispecies){
-    assert(ispecies < dvector.extent(0));
-    nTotal += dvector(ispecies,id);
-    assert(ispecies+nspecies < dvector.extent(0));
-    nTotalOld += dvector(ispecies+nspecies,id);
-  }
+  assert(id < (int)dvector.extent(1));
+  for (int ispecies = 0; ispecies < nspecies; ++ispecies) {
+    const auto atom_ind = species_ind_to_atom_prop_ind(ispecies);
+    const auto atom_ind_old = species_ind_to_atom_prop_ind_old(ispecies);
 
-  assert(isite1 >= 0);
-  assert(isite1 < nspecies);
-  assert(isite2 >= 0);
-  assert(isite2 < nspecies);
-  if (isOneFluid(isite1) == false){
-    nMoleculesOld1 = dvector(isite1+nspecies,id);
-    nMolecules1 = dvector(isite1,id);
+    nTotal += dvector(atom_ind,id);
+    nTotalOld += dvector(atom_ind_old,id);
+  }
+  if (nTotal < static_cast<KK_FLOAT>(MY_EPSILON) || nTotalOld < static_cast<KK_FLOAT>(MY_EPSILON))
+    Kokkos::abort("The number of molecules in CG particle is less than 10*DBL_EPSILON.");
+
+  assert(isOneFluid(isite1) || (isite1 >= 0 && isite1 < nspecies));
+  assert(isOneFluid(isite2) || (isite2 >= 0 && isite2 < nspecies));
+  if (isOneFluid(isite1) == false) {
+    const auto atom_site1_ind = species_ind_to_atom_prop_ind(isite1);
+    const auto atom_site1_ind_old = species_ind_to_atom_prop_ind_old(isite1);
+
+    nMoleculesOld1 = dvector(atom_site1_ind_old,id);
+    nMolecules1 = dvector(atom_site1_ind,id);
     fractionOld1 = nMoleculesOld1/nTotalOld;
     fraction1 = nMolecules1/nTotal;
   }
-  if (isOneFluid(isite2) == false){
-    nMoleculesOld2 = dvector(isite2+nspecies,id);
-    nMolecules2 = dvector(isite2,id);
+  if (isOneFluid(isite2) == false) {
+    const auto atom_site2_ind = species_ind_to_atom_prop_ind(isite2);
+    const auto atom_site2_ind_old = species_ind_to_atom_prop_ind_old(isite2);
+
+    nMoleculesOld2 = dvector(atom_site2_ind_old,id);
+    nMolecules2 = dvector(atom_site2_ind,id);
     fractionOld2 = nMoleculesOld2/nTotalOld;
     fraction2 = nMolecules2/nTotal;
   }
 
-  if (isOneFluid(isite1) || isOneFluid(isite2)){
+  if (isOneFluid(isite1) || isOneFluid(isite2)) {
     nMoleculesOFAold  = 0.0;
     nMoleculesOFA  = 0.0;
     fractionOFAold  = 0.0;
     fractionOFA  = 0.0;
 
-    for (int ispecies = 0; ispecies < nspecies; ispecies++){
+    for (int ispecies = 0; ispecies < nspecies; ispecies++) {
       if (isite1 == ispecies || isite2 == ispecies) continue;
-      nMoleculesOFAold += dvector(ispecies+nspecies,id);
-      nMoleculesOFA += dvector(ispecies,id);
-      fractionOFAold += dvector(ispecies+nspecies,id)/nTotalOld;
-      fractionOFA += dvector(ispecies,id)/nTotal;
+
+      const auto atom_ind = species_ind_to_atom_prop_ind(ispecies);
+      const auto atom_ind_old = species_ind_to_atom_prop_ind_old(ispecies);
+
+      nMoleculesOFAold += dvector(atom_ind_old,id);
+      nMoleculesOFA += dvector(atom_ind,id);
+      fractionOFAold += dvector(atom_ind_old,id)/nTotalOld;
+      fractionOFA += dvector(atom_ind,id)/nTotal;
     }
-    if(isOneFluid(isite1)){
-      nMoleculesOld1 = 1.0-(nTotalOld-nMoleculesOFAold);
-      nMolecules1 = 1.0-(nTotal-nMoleculesOFA);
+    if (isOneFluid(isite1)) {
+      nMoleculesOld1 = static_cast<KK_FLOAT>(1.0)-(nTotalOld-nMoleculesOFAold);
+      nMolecules1 = static_cast<KK_FLOAT>(1.0)-(nTotal-nMoleculesOFA);
       fractionOld1 = fractionOFAold;
       fraction1 = fractionOFA;
     }
-    if(isOneFluid(isite2)){
-      nMoleculesOld2 = 1.0-(nTotalOld-nMoleculesOFAold);
-      nMolecules2 = 1.0-(nTotal-nMoleculesOFA);
+    if (isOneFluid(isite2)) {
+      nMoleculesOld2 = static_cast<KK_FLOAT>(1.0)-(nTotalOld-nMoleculesOFAold);
+      nMolecules2 = static_cast<KK_FLOAT>(1.0)-(nTotal-nMoleculesOFA);
       fractionOld2 = fractionOFAold;
       fraction2 = fractionOFA;
     }
   }
 
-  if(fractionalWeighting){
+  if (fractionalWeighting) {
     mixWtSite1old = fractionOld1;
     mixWtSite1 = fraction1;
     mixWtSite2old = fractionOld2;
@@ -133,6 +152,7 @@ void getMixingWeights(
     mixWtSite2 = nMolecules2;
   }
 }
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
@@ -140,6 +160,7 @@ template<class DeviceType>
 PairTableRXKokkos<DeviceType>::PairTableRXKokkos(LAMMPS *lmp) : PairTable(lmp)
 {
   update_table = 0;
+  kokkosable = 1;
   atomKK = (AtomKokkos *) atom;
   execution_space = ExecutionSpaceFromDevice<DeviceType>::space;
   datamask_read = X_MASK | F_MASK | TYPE_MASK | ENERGY_MASK | VIRIAL_MASK |
@@ -151,6 +172,8 @@ PairTableRXKokkos<DeviceType>::PairTableRXKokkos(LAMMPS *lmp) : PairTable(lmp)
 
   site1 = nullptr;
   site2 = nullptr;
+
+  rx_fixKK = nullptr;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -163,12 +186,12 @@ PairTableRXKokkos<DeviceType>::~PairTableRXKokkos()
   delete [] site1;
   delete [] site2;
 
-  memoryKK->destroy_kokkos(k_eatom,eatom);
-  memoryKK->destroy_kokkos(k_vatom,vatom);
-
   if (allocated) {
-    memoryKK->destroy_kokkos(d_table->cutsq, cutsq);
-    memoryKK->destroy_kokkos(d_table->tabindex, tabindex);
+    memoryKK->destroy_kokkos(k_eatom,eatom);
+    memoryKK->destroy_kokkos(k_vatom,vatom);
+    memory->destroy(setflag);
+    memoryKK->destroy_kokkos(d_table->cutsq,cutsq);
+    memoryKK->destroy_kokkos(d_table->tabindex,tabindex);
   }
 
   delete h_table;
@@ -182,93 +205,98 @@ PairTableRXKokkos<DeviceType>::~PairTableRXKokkos()
 template<class DeviceType>
 void PairTableRXKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
 {
-  if(update_table)
+  if (update_table)
     create_kokkos_tables();
-  if(tabstyle == LOOKUP)
+  if (tabstyle == LOOKUP)
     compute_style<LOOKUP>(eflag_in,vflag_in);
-  if(tabstyle == LINEAR)
+  if (tabstyle == LINEAR)
     compute_style<LINEAR>(eflag_in,vflag_in);
-  if(tabstyle == SPLINE)
+  if (tabstyle == SPLINE)
     compute_style<SPLINE>(eflag_in,vflag_in);
-  if(tabstyle == BITMAP)
+  if (tabstyle == BITMAP)
     compute_style<BITMAP>(eflag_in,vflag_in);
 }
 
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION static int sbmask(const int& j)
 {
   return j >> SBBITS & 3;
 }
 
 template <class DeviceType, int TABSTYLE>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
-static F_FLOAT
-compute_fpair(F_FLOAT rsq,
+static KK_FLOAT
+compute_fpair(KK_FLOAT rsq,
               int itype, int jtype,
               typename PairTableRXKokkos<DeviceType>::TableDeviceConst const& d_table_const
               ) {
   Pair::union_int_float_t rsq_lookup;
-  double fpair;
+  KK_FLOAT fpair;
   const int tidx = d_table_const.tabindex(itype,jtype);
   if (TABSTYLE == PairTable::LOOKUP) {
-    const int itable = static_cast<int> ((rsq - d_table_const.innersq(tidx)) * d_table_const.invdelta(tidx));
-    fpair = d_table_const.f(tidx,itable);
+    const int itable = static_cast<int> ((rsq - static_cast<KK_FLOAT>(d_table_const.innersq(tidx))) * static_cast<KK_FLOAT>(d_table_const.invdelta(tidx)));
+    fpair = static_cast<KK_FLOAT>(d_table_const.f(tidx,itable));
   } else if (TABSTYLE == PairTable::LINEAR) {
-    const int itable = static_cast<int> ((rsq - d_table_const.innersq(tidx)) * d_table_const.invdelta(tidx));
-    const double fraction = (rsq - d_table_const.rsq(tidx,itable)) * d_table_const.invdelta(tidx);
-    fpair = d_table_const.f(tidx,itable) + fraction*d_table_const.df(tidx,itable);
+    const int itable = static_cast<int> ((rsq - static_cast<KK_FLOAT>(d_table_const.innersq(tidx))) * static_cast<KK_FLOAT>(d_table_const.invdelta(tidx)));
+    const KK_FLOAT fraction = (rsq - static_cast<KK_FLOAT>(d_table_const.rsq(tidx,itable))) * static_cast<KK_FLOAT>(d_table_const.invdelta(tidx));
+    fpair = static_cast<KK_FLOAT>(d_table_const.f(tidx,itable)) + fraction*static_cast<KK_FLOAT>(d_table_const.df(tidx,itable));
   } else if (TABSTYLE == PairTable::SPLINE) {
-    const int itable = static_cast<int> ((rsq - d_table_const.innersq(tidx)) * d_table_const.invdelta(tidx));
-    const double b = (rsq - d_table_const.rsq(tidx,itable)) * d_table_const.invdelta(tidx);
-    const double a = 1.0 - b;
-    fpair = a * d_table_const.f(tidx,itable) + b * d_table_const.f(tidx,itable+1) +
-      ((a*a*a-a)*d_table_const.f2(tidx,itable) + (b*b*b-b)*d_table_const.f2(tidx,itable+1)) *
-      d_table_const.deltasq6(tidx);
+    const int itable = static_cast<int> ((rsq - static_cast<KK_FLOAT>(d_table_const.innersq(tidx))) * static_cast<KK_FLOAT>(d_table_const.invdelta(tidx)));
+    const KK_FLOAT b = (rsq - static_cast<KK_FLOAT>(d_table_const.rsq(tidx,itable))) * static_cast<KK_FLOAT>(d_table_const.invdelta(tidx));
+    const KK_FLOAT a = static_cast<KK_FLOAT>(1.0) - b;
+    fpair = a * static_cast<KK_FLOAT>(d_table_const.f(tidx,itable)) + b * static_cast<KK_FLOAT>(d_table_const.f(tidx,itable+1)) +
+      ((a*a*a-a)*static_cast<KK_FLOAT>(d_table_const.f2(tidx,itable)) + (b*b*b-b)*static_cast<KK_FLOAT>(d_table_const.f2(tidx,itable+1))) *
+      static_cast<KK_FLOAT>(d_table_const.deltasq6(tidx));
   } else {
     rsq_lookup.f = rsq;
     int itable = rsq_lookup.i & d_table_const.nmask(tidx);
     itable >>= d_table_const.nshiftbits(tidx);
-    const double fraction = (rsq_lookup.f - d_table_const.rsq(tidx,itable)) * d_table_const.drsq(tidx,itable);
-    fpair = d_table_const.f(tidx,itable) + fraction*d_table_const.df(tidx,itable);
+    const KK_FLOAT fraction = (rsq_lookup.f - static_cast<KK_FLOAT>(d_table_const.rsq(tidx,itable))) * static_cast<KK_FLOAT>(d_table_const.drsq(tidx,itable));
+    fpair = static_cast<KK_FLOAT>(d_table_const.f(tidx,itable)) + fraction*static_cast<KK_FLOAT>(d_table_const.df(tidx,itable));
   }
   return fpair;
 }
 
 template<class DeviceType, int TABSTYLE>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
-static F_FLOAT
+static KK_FLOAT
 compute_evdwl(
-    F_FLOAT rsq,
+    KK_FLOAT rsq,
     int itype, int jtype,
     typename PairTableRXKokkos<DeviceType>::TableDeviceConst const& d_table_const
     ) {
-  double evdwl;
+  KK_FLOAT evdwl;
   Pair::union_int_float_t rsq_lookup;
   const int tidx = d_table_const.tabindex(itype,jtype);
   if (TABSTYLE == PairTable::LOOKUP) {
-    const int itable = static_cast<int> ((rsq - d_table_const.innersq(tidx)) * d_table_const.invdelta(tidx));
-    evdwl = d_table_const.e(tidx,itable);
+    const int itable = static_cast<int> ((rsq - static_cast<KK_FLOAT>(d_table_const.innersq(tidx))) * static_cast<KK_FLOAT>(d_table_const.invdelta(tidx)));
+    evdwl = static_cast<KK_FLOAT>(d_table_const.e(tidx,itable));
   } else if (TABSTYLE == PairTable::LINEAR) {
-    const int itable = static_cast<int> ((rsq - d_table_const.innersq(tidx)) * d_table_const.invdelta(tidx));
-    const double fraction = (rsq - d_table_const.rsq(tidx,itable)) * d_table_const.invdelta(tidx);
-    evdwl = d_table_const.e(tidx,itable) + fraction*d_table_const.de(tidx,itable);
+    const int itable = static_cast<int> ((rsq - static_cast<KK_FLOAT>(d_table_const.innersq(tidx))) * static_cast<KK_FLOAT>(d_table_const.invdelta(tidx)));
+    const KK_FLOAT fraction = (rsq - static_cast<KK_FLOAT>(d_table_const.rsq(tidx,itable))) * static_cast<KK_FLOAT>(d_table_const.invdelta(tidx));
+    evdwl = static_cast<KK_FLOAT>(d_table_const.e(tidx,itable)) + fraction*static_cast<KK_FLOAT>(d_table_const.de(tidx,itable));
   } else if (TABSTYLE == PairTable::SPLINE) {
-    const int itable = static_cast<int> ((rsq - d_table_const.innersq(tidx)) * d_table_const.invdelta(tidx));
-    const double b = (rsq - d_table_const.rsq(tidx,itable)) * d_table_const.invdelta(tidx);
-    const double a = 1.0 - b;
-    evdwl = a * d_table_const.e(tidx,itable) + b * d_table_const.e(tidx,itable+1) +
-        ((a*a*a-a)*d_table_const.e2(tidx,itable) + (b*b*b-b)*d_table_const.e2(tidx,itable+1)) *
-        d_table_const.deltasq6(tidx);
+    const int itable = static_cast<int> ((rsq - static_cast<KK_FLOAT>(d_table_const.innersq(tidx))) * static_cast<KK_FLOAT>(d_table_const.invdelta(tidx)));
+    const KK_FLOAT b = (rsq - static_cast<KK_FLOAT>(d_table_const.rsq(tidx,itable))) * static_cast<KK_FLOAT>(d_table_const.invdelta(tidx));
+    const KK_FLOAT a = static_cast<KK_FLOAT>(1.0) - b;
+    evdwl = a * static_cast<KK_FLOAT>(d_table_const.e(tidx,itable)) + b * static_cast<KK_FLOAT>(d_table_const.e(tidx,itable+1)) +
+        ((a*a*a-a)*static_cast<KK_FLOAT>(d_table_const.e2(tidx,itable)) + (b*b*b-b)*static_cast<KK_FLOAT>(d_table_const.e2(tidx,itable+1))) *
+        static_cast<KK_FLOAT>(d_table_const.deltasq6(tidx));
   } else {
     rsq_lookup.f = rsq;
     int itable = rsq_lookup.i & d_table_const.nmask(tidx);
     itable >>= d_table_const.nshiftbits(tidx);
-    const double fraction = (rsq_lookup.f - d_table_const.rsq(tidx,itable)) * d_table_const.drsq(tidx,itable);
-    evdwl = d_table_const.e(tidx,itable) + fraction*d_table_const.de(tidx,itable);
+    const KK_FLOAT fraction = (rsq_lookup.f - static_cast<KK_FLOAT>(d_table_const.rsq(tidx,itable))) * static_cast<KK_FLOAT>(d_table_const.drsq(tidx,itable));
+    evdwl = static_cast<KK_FLOAT>(d_table_const.e(tidx,itable)) + fraction*static_cast<KK_FLOAT>(d_table_const.de(tidx,itable));
   }
   return evdwl;
 }
 
+namespace {
 template<class DeviceType, int NEIGHFLAG, int TABSTYLE, int NEWTON_PAIR>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 void
 ev_tally(
@@ -280,20 +308,20 @@ ev_tally(
     int nlocal,
     int i, int j,
     EV_FLOAT& ev,
-    F_FLOAT epair, F_FLOAT fpair,
-    F_FLOAT delx, F_FLOAT dely, F_FLOAT delz,
-    Kokkos::View<F_FLOAT*[6],
-                 typename ArrayTypes<DeviceType>::t_virial_array::array_layout,
-                 DeviceType,
+    KK_FLOAT epair, KK_FLOAT fpair,
+    KK_FLOAT delx, KK_FLOAT dely, KK_FLOAT delz,
+    Kokkos::View<KK_ACC_FLOAT*[6],
+                 typename ArrayTypes<DeviceType>::t_kkacc_1d_6::array_layout,
+                 typename KKDevice<DeviceType>::value,
                  Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > const& v_vatom,
-    Kokkos::View<E_FLOAT*,
-                 typename ArrayTypes<DeviceType>::t_efloat_1d::array_layout,
-                 DeviceType,
+    Kokkos::View<KK_ACC_FLOAT*,
+                 typename ArrayTypes<DeviceType>::t_kkacc_1d::array_layout,
+                 typename KKDevice<DeviceType>::value,
                  Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > const& v_eatom)
 {
   if (eflag) {
     if (eflag_atom) {
-      auto epairhalf = 0.5 * epair;
+      auto epairhalf = static_cast<KK_ACC_FLOAT>(0.5) * static_cast<KK_ACC_FLOAT>(epair);
       if (NEIGHFLAG!=FULL) {
         if (NEWTON_PAIR || i < nlocal) v_eatom[i] += epairhalf;
         if (NEWTON_PAIR || j < nlocal) v_eatom[j] += epairhalf;
@@ -314,72 +342,74 @@ ev_tally(
     if (vflag_global) {
       if (NEIGHFLAG!=FULL) {
         if (NEWTON_PAIR) {
-          ev.v[0] += v0;
-          ev.v[1] += v1;
-          ev.v[2] += v2;
-          ev.v[3] += v3;
-          ev.v[4] += v4;
-          ev.v[5] += v5;
+          ev.v[0] += static_cast<KK_ACC_FLOAT>(v0);
+          ev.v[1] += static_cast<KK_ACC_FLOAT>(v1);
+          ev.v[2] += static_cast<KK_ACC_FLOAT>(v2);
+          ev.v[3] += static_cast<KK_ACC_FLOAT>(v3);
+          ev.v[4] += static_cast<KK_ACC_FLOAT>(v4);
+          ev.v[5] += static_cast<KK_ACC_FLOAT>(v5);
         } else {
           if (i < nlocal) {
-            ev.v[0] += 0.5*v0;
-            ev.v[1] += 0.5*v1;
-            ev.v[2] += 0.5*v2;
-            ev.v[3] += 0.5*v3;
-            ev.v[4] += 0.5*v4;
-            ev.v[5] += 0.5*v5;
+            ev.v[0] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v0);
+            ev.v[1] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v1);
+            ev.v[2] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v2);
+            ev.v[3] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v3);
+            ev.v[4] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v4);
+            ev.v[5] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v5);
           }
           if (j < nlocal) {
-            ev.v[0] += 0.5*v0;
-            ev.v[1] += 0.5*v1;
-            ev.v[2] += 0.5*v2;
-            ev.v[3] += 0.5*v3;
-            ev.v[4] += 0.5*v4;
-            ev.v[5] += 0.5*v5;
+            ev.v[0] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v0);
+            ev.v[1] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v1);
+            ev.v[2] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v2);
+            ev.v[3] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v3);
+            ev.v[4] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v4);
+            ev.v[5] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v5);
           }
         }
       } else {
-        ev.v[0] += 0.5*v0;
-        ev.v[1] += 0.5*v1;
-        ev.v[2] += 0.5*v2;
-        ev.v[3] += 0.5*v3;
-        ev.v[4] += 0.5*v4;
-        ev.v[5] += 0.5*v5;
+        ev.v[0] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v0);
+        ev.v[1] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v1);
+        ev.v[2] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v2);
+        ev.v[3] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v3);
+        ev.v[4] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v4);
+        ev.v[5] += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v5);
       }
     }
 
     if (vflag_atom) {
       if (NEIGHFLAG!=FULL) {
         if (NEWTON_PAIR || i < nlocal) {
-          v_vatom(i,0) += 0.5*v0;
-          v_vatom(i,1) += 0.5*v1;
-          v_vatom(i,2) += 0.5*v2;
-          v_vatom(i,3) += 0.5*v3;
-          v_vatom(i,4) += 0.5*v4;
-          v_vatom(i,5) += 0.5*v5;
+          v_vatom(i,0) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v0);
+          v_vatom(i,1) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v1);
+          v_vatom(i,2) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v2);
+          v_vatom(i,3) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v3);
+          v_vatom(i,4) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v4);
+          v_vatom(i,5) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v5);
         }
         if (NEWTON_PAIR || j < nlocal) {
-          v_vatom(j,0) += 0.5*v0;
-          v_vatom(j,1) += 0.5*v1;
-          v_vatom(j,2) += 0.5*v2;
-          v_vatom(j,3) += 0.5*v3;
-          v_vatom(j,4) += 0.5*v4;
-          v_vatom(j,5) += 0.5*v5;
+          v_vatom(j,0) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v0);
+          v_vatom(j,1) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v1);
+          v_vatom(j,2) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v2);
+          v_vatom(j,3) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v3);
+          v_vatom(j,4) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v4);
+          v_vatom(j,5) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v5);
         }
       } else {
-        v_vatom(i,0) += 0.5*v0;
-        v_vatom(i,1) += 0.5*v1;
-        v_vatom(i,2) += 0.5*v2;
-        v_vatom(i,3) += 0.5*v3;
-        v_vatom(i,4) += 0.5*v4;
-        v_vatom(i,5) += 0.5*v5;
+        v_vatom(i,0) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v0);
+        v_vatom(i,1) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v1);
+        v_vatom(i,2) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v2);
+        v_vatom(i,3) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v3);
+        v_vatom(i,4) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v4);
+        v_vatom(i,5) += static_cast<KK_ACC_FLOAT>(0.5)*static_cast<KK_ACC_FLOAT>(v5);
       }
     }
   }
 }
+}    // namespace
 
 template <class DeviceType, int NEIGHFLAG, bool STACKPARAMS, int TABSTYLE,
           int EVFLAG, int NEWTON_PAIR>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 static EV_FLOAT
 compute_item(
@@ -388,26 +418,26 @@ compute_item(
     typename ArrayTypes<DeviceType>::t_int_1d_const const& d_ilist,
     typename ArrayTypes<DeviceType>::t_neighbors_2d_const const& d_neighbors,
     typename ArrayTypes<DeviceType>::t_int_1d_const const& d_numneigh,
-    typename ArrayTypes<DeviceType>::t_x_array_randomread const& x,
+    typename ArrayTypes<DeviceType>::t_kkfloat_1d_3_lr_randomread const& x,
     typename ArrayTypes<DeviceType>::t_int_1d_randomread const& type,
-    Kokkos::View<double*, DeviceType> const& mixWtSite1old,
-    Kokkos::View<double*, DeviceType> const& mixWtSite2old,
-    Kokkos::View<double*, DeviceType> const& mixWtSite1,
-    Kokkos::View<double*, DeviceType> const& mixWtSite2,
-    Few<int, 4> const& special_lj,
-    Few<Few<F_FLOAT, MAX_TYPES_STACKPARAMS+1>, MAX_TYPES_STACKPARAMS+1> const& m_cutsq,
-    typename ArrayTypes<DeviceType>::t_ffloat_2d const& d_cutsq,
-    Kokkos::View<F_FLOAT*[3],
-      typename ArrayTypes<DeviceType>::t_f_array::array_layout,
-      DeviceType,
+    Kokkos::View<KK_FLOAT*, DeviceType> const& mixWtSite1old,
+    Kokkos::View<KK_FLOAT*, DeviceType> const& mixWtSite2old,
+    Kokkos::View<KK_FLOAT*, DeviceType> const& mixWtSite1,
+    Kokkos::View<KK_FLOAT*, DeviceType> const& mixWtSite2,
+    Few<double, 4> const& special_lj,
+    Few<Few<double, MAX_TYPES_STACKPARAMS+1>, MAX_TYPES_STACKPARAMS+1> const& m_cutsq,
+    typename ArrayTypes<DeviceType>::t_double_2d_lr const& d_cutsq,
+    Kokkos::View<KK_ACC_FLOAT*[3],
+      typename ArrayTypes<DeviceType>::t_kkacc_1d_3::array_layout,
+      typename KKDevice<DeviceType>::value,
       Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > const& f,
-    Kokkos::View<E_FLOAT*,
-                 typename ArrayTypes<DeviceType>::t_efloat_1d::array_layout,
-                 DeviceType,
+    Kokkos::View<KK_FLOAT*,
+                 typename ArrayTypes<DeviceType>::t_kkfloat_1d::array_layout,
+                 typename KKDevice<DeviceType>::value,
                  Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > const& uCG,
-    Kokkos::View<E_FLOAT*,
-                 typename ArrayTypes<DeviceType>::t_efloat_1d::array_layout,
-                 DeviceType,
+    Kokkos::View<KK_FLOAT*,
+                 typename ArrayTypes<DeviceType>::t_kkfloat_1d::array_layout,
+                 typename KKDevice<DeviceType>::value,
                  Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > const& uCGnew,
     int isite1, int isite2,
     typename PairTableRXKokkos<DeviceType>::TableDeviceConst const& d_table_const,
@@ -416,13 +446,13 @@ compute_item(
     int vflag,
     int vflag_global,
     int vflag_atom,
-    Kokkos::View<F_FLOAT*[6],
-                 typename ArrayTypes<DeviceType>::t_virial_array::array_layout,
-                 DeviceType,
+    Kokkos::View<KK_ACC_FLOAT*[6],
+                 typename ArrayTypes<DeviceType>::t_kkacc_1d_6::array_layout,
+                 typename KKDevice<DeviceType>::value,
                  Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > const& v_vatom,
-    Kokkos::View<E_FLOAT*,
-                 typename ArrayTypes<DeviceType>::t_efloat_1d::array_layout,
-                 DeviceType,
+    Kokkos::View<KK_ACC_FLOAT*,
+                 typename ArrayTypes<DeviceType>::t_kkacc_1d::array_layout,
+                 typename KKDevice<DeviceType>::value,
                  Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > const& v_eatom) {
   EV_FLOAT ev;
   auto i = d_ilist(ii);
@@ -435,9 +465,9 @@ compute_item(
       d_neighbors, d_numneigh);
   auto jnum = d_numneigh(i);
 
-  double uCG_i = 0.0;
-  double uCGnew_i = 0.0;
-  double fx_i = 0.0, fy_i = 0.0, fz_i = 0.0;
+  KK_FLOAT uCG_i = 0.0;
+  KK_FLOAT uCGnew_i = 0.0;
+  KK_FLOAT fx_i = 0.0, fy_i = 0.0, fz_i = 0.0;
 
   auto mixWtSite1old_i = mixWtSite1old(i);
   auto mixWtSite2old_i = mixWtSite2old(i);
@@ -446,7 +476,7 @@ compute_item(
 
   for (int jj = 0; jj < jnum; jj++) {
     auto j = jlist(jj);
-    const F_FLOAT factor_lj = special_lj[sbmask(j)];
+    const KK_FLOAT factor_lj = special_lj[sbmask(j)];
     j &= NEIGHMASK;
 
     auto delx = xtmp - x(j,0);
@@ -455,7 +485,7 @@ compute_item(
     auto rsq = delx*delx + dely*dely + delz*delz;
     auto jtype = type(j);
 
-    if(rsq < (STACKPARAMS ? m_cutsq[itype][jtype] : d_cutsq(itype,jtype))) {
+    if (static_cast<double>(rsq) < (STACKPARAMS ? m_cutsq[itype][jtype] : d_cutsq(itype,jtype))) {
       auto mixWtSite1old_j = mixWtSite1old(j);
       auto mixWtSite2old_j = mixWtSite2old(j);
       auto mixWtSite1_j = mixWtSite1(j);
@@ -464,9 +494,9 @@ compute_item(
       auto fpair = factor_lj * compute_fpair<DeviceType,TABSTYLE>(
           rsq,itype,jtype,d_table_const);
 
-      if (isite1 == isite2) fpair *= sqrt(mixWtSite1old_i * mixWtSite2old_j);
-      else fpair *= (sqrt(mixWtSite1old_i * mixWtSite2old_j) +
-                     sqrt(mixWtSite2old_i * mixWtSite1old_j));
+      if (isite1 == isite2) fpair *= Kokkos::sqrt(mixWtSite1old_i * mixWtSite2old_j);
+      else fpair *= (Kokkos::sqrt(mixWtSite1old_i * mixWtSite2old_j) +
+                     Kokkos::sqrt(mixWtSite2old_i * mixWtSite1old_j));
 
       fx_i += delx*fpair;
       fy_i += dely*fpair;
@@ -475,35 +505,35 @@ compute_item(
       auto do_half = (NEIGHFLAG==HALF || NEIGHFLAG==HALFTHREAD) &&
                      (NEWTON_PAIR || j < nlocal);
       if (do_half) {
-        f(j,0) -= delx*fpair;
-        f(j,1) -= dely*fpair;
-        f(j,2) -= delz*fpair;
+        f(j,0) -= static_cast<KK_ACC_FLOAT>(delx*fpair);
+        f(j,1) -= static_cast<KK_ACC_FLOAT>(dely*fpair);
+        f(j,2) -= static_cast<KK_ACC_FLOAT>(delz*fpair);
       }
 
       auto evdwl = compute_evdwl<DeviceType,TABSTYLE>(
           rsq,itype,jtype,d_table_const);
 
-      double evdwlOld;
+      KK_FLOAT evdwlOld;
       if (isite1 == isite2) {
-        evdwlOld = sqrt(mixWtSite1old_i*mixWtSite2old_j)*evdwl;
-        evdwl = sqrt(mixWtSite1_i*mixWtSite2_j)*evdwl;
+        evdwlOld = Kokkos::sqrt(mixWtSite1old_i*mixWtSite2old_j)*evdwl;
+        evdwl = Kokkos::sqrt(mixWtSite1_i*mixWtSite2_j)*evdwl;
       } else {
-        evdwlOld = (sqrt(mixWtSite1old_i*mixWtSite2old_j) +
-                    sqrt(mixWtSite2old_i*mixWtSite1old_j))*evdwl;
-        evdwl = (sqrt(mixWtSite1_i*mixWtSite2_j) +
-                 sqrt(mixWtSite2_i*mixWtSite1_j))*evdwl;
+        evdwlOld = (Kokkos::sqrt(mixWtSite1old_i*mixWtSite2old_j) +
+                    Kokkos::sqrt(mixWtSite2old_i*mixWtSite1old_j))*evdwl;
+        evdwl = (Kokkos::sqrt(mixWtSite1_i*mixWtSite2_j) +
+                 Kokkos::sqrt(mixWtSite2_i*mixWtSite1_j))*evdwl;
       }
       evdwlOld *= factor_lj;
       evdwl *= factor_lj;
 
-      uCG_i += 0.5*evdwlOld;
-      if (do_half) uCG(j) += 0.5*evdwlOld;
+      uCG_i += static_cast<KK_FLOAT>(0.5)*evdwlOld;
+      if (do_half) uCG(j) += static_cast<KK_FLOAT>(0.5)*evdwlOld;
 
-      uCGnew_i += 0.5*evdwl;
-      if (do_half) uCGnew(j) += 0.5*evdwl;
+      uCGnew_i += static_cast<KK_FLOAT>(0.5)*evdwl;
+      if (do_half) uCGnew(j) += static_cast<KK_FLOAT>(0.5)*evdwl;
       evdwl = evdwlOld;
 
-      ev.evdwl += (do_half ? 1.0 : 0.5)*evdwl;
+      ev.evdwl += (do_half ? static_cast<KK_ACC_FLOAT>(1.0) : static_cast<KK_ACC_FLOAT>(0.5))*static_cast<KK_ACC_FLOAT>(evdwl);
 
       if (EVFLAG) {
         ev_tally<DeviceType,NEIGHFLAG,TABSTYLE,NEWTON_PAIR>(
@@ -518,9 +548,9 @@ compute_item(
   uCG(i) += uCG_i;
   uCGnew(i) += uCGnew_i;
 
-  f(i,0) += fx_i;
-  f(i,1) += fy_i;
-  f(i,2) += fz_i;
+  f(i,0) += static_cast<KK_ACC_FLOAT>(fx_i);
+  f(i,1) += static_cast<KK_ACC_FLOAT>(fy_i);
+  f(i,2) += static_cast<KK_ACC_FLOAT>(fz_i);
 
   return ev;
 }
@@ -533,25 +563,27 @@ static void compute_all_items(
     typename ArrayTypes<DeviceType>::t_int_1d_const d_ilist,
     typename ArrayTypes<DeviceType>::t_neighbors_2d_const d_neighbors,
     typename ArrayTypes<DeviceType>::t_int_1d_const d_numneigh,
-    typename ArrayTypes<DeviceType>::t_x_array_randomread x,
+    typename ArrayTypes<DeviceType>::t_kkfloat_1d_3_lr_randomread x,
     typename ArrayTypes<DeviceType>::t_int_1d_randomread type,
-    Kokkos::View<double*, DeviceType> const& mixWtSite1old,
-    Kokkos::View<double*, DeviceType> const& mixWtSite2old,
-    Kokkos::View<double*, DeviceType> const& mixWtSite1,
-    Kokkos::View<double*, DeviceType> const& mixWtSite2,
-    Few<int, 4> special_lj,
-    Few<Few<F_FLOAT, MAX_TYPES_STACKPARAMS+1>, MAX_TYPES_STACKPARAMS+1> m_cutsq,
-    typename ArrayTypes<DeviceType>::t_ffloat_2d d_cutsq,
-    Kokkos::View<F_FLOAT*[3],
-      typename ArrayTypes<DeviceType>::t_f_array::array_layout,
-      DeviceType,
+    Kokkos::View<KK_FLOAT*, DeviceType> const& mixWtSite1old,
+    Kokkos::View<KK_FLOAT*, DeviceType> const& mixWtSite2old,
+    Kokkos::View<KK_FLOAT*, DeviceType> const& mixWtSite1,
+    Kokkos::View<KK_FLOAT*, DeviceType> const& mixWtSite2,
+    Few<double, 4> special_lj,
+    Few<Few<double, MAX_TYPES_STACKPARAMS+1>, MAX_TYPES_STACKPARAMS+1> m_cutsq,
+    typename ArrayTypes<DeviceType>::t_double_2d_lr d_cutsq,
+    Kokkos::View<KK_ACC_FLOAT*[3],
+      typename ArrayTypes<DeviceType>::t_kkacc_1d_3::array_layout,
+      typename KKDevice<DeviceType>::value,
       Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > f,
-    Kokkos::View<E_FLOAT*,
-                 typename ArrayTypes<DeviceType>::t_efloat_1d::array_layout,
-                 DeviceType,Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > uCG,
-    Kokkos::View<E_FLOAT*,
-                 typename ArrayTypes<DeviceType>::t_efloat_1d::array_layout,
-                 DeviceType,Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > uCGnew,
+    Kokkos::View<KK_FLOAT*,
+                 typename ArrayTypes<DeviceType>::t_kkfloat_1d::array_layout,
+                 typename KKDevice<DeviceType>::value,
+                 Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > uCG,
+    Kokkos::View<KK_FLOAT*,
+                 typename ArrayTypes<DeviceType>::t_kkfloat_1d::array_layout,
+                 typename KKDevice<DeviceType>::value,
+                 Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > uCGnew,
     int isite1, int isite2,
     typename PairTableRXKokkos<DeviceType>::TableDeviceConst d_table_const,
     int eflag,
@@ -559,17 +591,17 @@ static void compute_all_items(
     int vflag,
     int vflag_global,
     int vflag_atom,
-    Kokkos::View<F_FLOAT*[6],
-                 typename ArrayTypes<DeviceType>::t_virial_array::array_layout,
-                 DeviceType,
+    Kokkos::View<KK_ACC_FLOAT*[6],
+                 typename ArrayTypes<DeviceType>::t_kkacc_1d_6::array_layout,
+                 typename KKDevice<DeviceType>::value,
                  Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > v_vatom,
-    Kokkos::View<E_FLOAT*,
-                 typename ArrayTypes<DeviceType>::t_efloat_1d::array_layout,
-                 DeviceType,
+    Kokkos::View<KK_ACC_FLOAT*,
+                 typename ArrayTypes<DeviceType>::t_kkacc_1d::array_layout,
+                 typename KKDevice<DeviceType>::value,
                  Kokkos::MemoryTraits<AtomicF<NEIGHFLAG>::value> > v_eatom) {
   if (eflag || vflag) {
-    Kokkos::parallel_reduce(inum,
-    LAMMPS_LAMBDA(int i, EV_FLOAT& energy_virial) {
+    Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType>(0,inum),
+     LAMMPS_LAMBDA(int i, EV_FLOAT& energy_virial) {
         energy_virial +=
           compute_item<DeviceType,NEIGHFLAG,STACKPARAMS,TABSTYLE,1,NEWTON_PAIR>(
             i, nlocal, d_ilist, d_neighbors, d_numneigh, x, type,
@@ -579,8 +611,8 @@ static void compute_all_items(
             vflag, vflag_global, vflag_atom, v_vatom, v_eatom);
     }, ev);
   } else {
-    Kokkos::parallel_for(inum,
-    LAMMPS_LAMBDA(int i) {
+    Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0,inum),
+     LAMMPS_LAMBDA(int i) {
         compute_item<DeviceType,NEIGHFLAG,STACKPARAMS,TABSTYLE,0,NEWTON_PAIR>(
             i, nlocal, d_ilist, d_neighbors, d_numneigh, x, type,
             mixWtSite1old, mixWtSite2old, mixWtSite1, mixWtSite2,
@@ -594,18 +626,23 @@ static void compute_all_items(
 template<class DeviceType>
 static void getAllMixingWeights(
     int ntotal,
-    typename ArrayTypes<DeviceType>::t_float_2d_randomread dvector,
-    int nspecies,
+    typename ArrayTypes<DeviceType>::t_kkfloat_2d_randomread dvector,
+    typename ArrayTypes<DeviceType>::t_int_1d species_ind_to_atom_prop_ind,
+    typename ArrayTypes<DeviceType>::t_int_1d species_ind_to_atom_prop_ind_old,
     int isite1, int isite2,
     bool fractionalWeighting,
-    Kokkos::View<double*, DeviceType> const& mixWtSite1old,
-    Kokkos::View<double*, DeviceType> const& mixWtSite2old,
-    Kokkos::View<double*, DeviceType> const& mixWtSite1,
-    Kokkos::View<double*, DeviceType> const& mixWtSite2) {
-  Kokkos::parallel_for(ntotal,
-  LAMMPS_LAMBDA(int i) {
-      getMixingWeights<DeviceType>(dvector,nspecies,isite1,isite2,fractionalWeighting,
-        i, mixWtSite1old(i), mixWtSite2old(i), mixWtSite1(i), mixWtSite2(i));
+    Kokkos::View<KK_FLOAT*, DeviceType> const& mixWtSite1old,
+    Kokkos::View<KK_FLOAT*, DeviceType> const& mixWtSite2old,
+    Kokkos::View<KK_FLOAT*, DeviceType> const& mixWtSite1,
+    Kokkos::View<KK_FLOAT*, DeviceType> const& mixWtSite2) {
+  Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0,ntotal),
+   LAMMPS_LAMBDA(int i) {
+      getMixingWeights<DeviceType>(dvector,
+                                   species_ind_to_atom_prop_ind,
+                                   species_ind_to_atom_prop_ind_old,
+                                   isite1,isite2,fractionalWeighting,i,
+                                   mixWtSite1old(i), mixWtSite2old(i),
+                                   mixWtSite1(i), mixWtSite2(i));
   });
 }
 
@@ -627,13 +664,13 @@ void PairTableRXKokkos<DeviceType>::compute_style(int eflag_in, int vflag_in)
   }
   if (vflag_atom) {
     memoryKK->destroy_kokkos(k_vatom,vatom);
-    memoryKK->create_kokkos(k_vatom,vatom,maxvatom,6,"pair:vatom");
+    memoryKK->create_kokkos(k_vatom,vatom,maxvatom,"pair:vatom");
     d_vatom = k_vatom.template view<DeviceType>();
   }
 
   atomKK->sync(execution_space,datamask_read);
   if (eflag || vflag) atomKK->modified(execution_space,datamask_modify);
-  else atomKK->modified(execution_space,F_MASK);
+  else atomKK->modified(execution_space,F_MASK | UCG_MASK | UCGNEW_MASK);
 
   x = atomKK->k_x.view<DeviceType>();
   f = atomKK->k_f.view<DeviceType>();
@@ -641,7 +678,7 @@ void PairTableRXKokkos<DeviceType>::compute_style(int eflag_in, int vflag_in)
   auto uCG = atomKK->k_uCG.view<DeviceType>();
   auto uCGnew = atomKK->k_uCGnew.view<DeviceType>();
   auto nlocal = atom->nlocal;
-  Few<int, 4> special_lj_local;
+  Few<double, 4> special_lj_local;
   special_lj_local[0] = force->special_lj[0];
   special_lj_local[1] = force->special_lj[1];
   special_lj_local[2] = force->special_lj[2];
@@ -650,25 +687,27 @@ void PairTableRXKokkos<DeviceType>::compute_style(int eflag_in, int vflag_in)
   d_cutsq = d_table->cutsq;
   // loop over neighbors of my atoms
 
+  copymode = 1;
+
   const int ntotal = atom->nlocal + atom->nghost;
-  if (ntotal > mixWtSite1.extent(0)) {
-    mixWtSite1old = Kokkos::View<double*, DeviceType>("PairTableRXKokkos::mixWtSite1old", ntotal);
-    mixWtSite2old = Kokkos::View<double*, DeviceType>("PairTableRXKokkos::mixWtSite2old", ntotal);
-    mixWtSite1 = Kokkos::View<double*, DeviceType>("PairTableRXKokkos::mixWtSite1", ntotal);
-    mixWtSite2 = Kokkos::View<double*, DeviceType>("PairTableRXKokkos::mixWtSite2", ntotal);
+  if (ntotal > (int)mixWtSite1.extent(0)) {
+    mixWtSite1old = Kokkos::View<KK_FLOAT*, DeviceType>("PairTableRXKokkos::mixWtSite1old", ntotal);
+    mixWtSite2old = Kokkos::View<KK_FLOAT*, DeviceType>("PairTableRXKokkos::mixWtSite2old", ntotal);
+    mixWtSite1 = Kokkos::View<KK_FLOAT*, DeviceType>("PairTableRXKokkos::mixWtSite1", ntotal);
+    mixWtSite2 = Kokkos::View<KK_FLOAT*, DeviceType>("PairTableRXKokkos::mixWtSite2", ntotal);
   }
 
   getAllMixingWeights(ntotal, atomKK->k_dvector.template view<DeviceType>(),
-      nspecies, isite1, isite2, fractionalWeighting,
-      mixWtSite1old, mixWtSite2old, mixWtSite1, mixWtSite2);
-
-  if (neighflag == N2) error->all(FLERR,"pair table/rx/kk can't handle N2 yet\n");
+                      rx_fixKK->get_k_species_ind_to_atom_prop_ind().template view<DeviceType>(),
+                      rx_fixKK->get_k_species_ind_to_atom_prop_ind_old().template view<DeviceType>(),
+                      isite1, isite2, fractionalWeighting,
+                      mixWtSite1old, mixWtSite2old, mixWtSite1, mixWtSite2);
 
   NeighListKokkos<DeviceType>* l =
-    dynamic_cast<NeighListKokkos<DeviceType>*>(list);
+    static_cast<NeighListKokkos<DeviceType>*>(list);
 
   EV_FLOAT ev;
-  if(atom->ntypes > MAX_TYPES_STACKPARAMS) {
+  if (atom->ntypes > MAX_TYPES_STACKPARAMS) {
     if (neighflag == HALFTHREAD) {
       if (newton_pair) {
         compute_all_items<DeviceType,HALFTHREAD,false,TABSTYLE,1>(
@@ -770,27 +809,29 @@ void PairTableRXKokkos<DeviceType>::compute_style(int eflag_in, int vflag_in)
     }
   }
 
-  if (eflag) eng_vdwl += ev.evdwl;
+  if (eflag_global) eng_vdwl += static_cast<double>(ev.evdwl);
   if (vflag_global) {
-    virial[0] += ev.v[0];
-    virial[1] += ev.v[1];
-    virial[2] += ev.v[2];
-    virial[3] += ev.v[3];
-    virial[4] += ev.v[4];
-    virial[5] += ev.v[5];
+    virial[0] += static_cast<double>(ev.v[0]);
+    virial[1] += static_cast<double>(ev.v[1]);
+    virial[2] += static_cast<double>(ev.v[2]);
+    virial[3] += static_cast<double>(ev.v[3]);
+    virial[4] += static_cast<double>(ev.v[4]);
+    virial[5] += static_cast<double>(ev.v[5]);
   }
 
   if (vflag_fdotr) pair_virial_fdotr_compute(this);
 
   if (eflag_atom) {
     k_eatom.template modify<DeviceType>();
-    k_eatom.template sync<LMPHostType>();
+    k_eatom.sync_host();
   }
 
   if (vflag_atom) {
     k_vatom.template modify<DeviceType>();
-    k_vatom.template sync<LMPHostType>();
+    k_vatom.sync_host();
   }
+
+  copymode = 0;
 }
 
 template<class DeviceType>
@@ -804,12 +845,12 @@ void PairTableRXKokkos<DeviceType>::create_kokkos_tables()
   memoryKK->create_kokkos(d_table->invdelta,h_table->invdelta,ntables,"Table::invdelta");
   memoryKK->create_kokkos(d_table->deltasq6,h_table->deltasq6,ntables,"Table::deltasq6");
 
-  if(tabstyle == LOOKUP) {
+  if (tabstyle == LOOKUP) {
     memoryKK->create_kokkos(d_table->e,h_table->e,ntables,tlm1,"Table::e");
     memoryKK->create_kokkos(d_table->f,h_table->f,ntables,tlm1,"Table::f");
   }
 
-  if(tabstyle == LINEAR) {
+  if (tabstyle == LINEAR) {
     memoryKK->create_kokkos(d_table->rsq,h_table->rsq,ntables,tablength,"Table::rsq");
     memoryKK->create_kokkos(d_table->e,h_table->e,ntables,tablength,"Table::e");
     memoryKK->create_kokkos(d_table->f,h_table->f,ntables,tablength,"Table::f");
@@ -817,7 +858,7 @@ void PairTableRXKokkos<DeviceType>::create_kokkos_tables()
     memoryKK->create_kokkos(d_table->df,h_table->df,ntables,tlm1,"Table::df");
   }
 
-  if(tabstyle == SPLINE) {
+  if (tabstyle == SPLINE) {
     memoryKK->create_kokkos(d_table->rsq,h_table->rsq,ntables,tablength,"Table::rsq");
     memoryKK->create_kokkos(d_table->e,h_table->e,ntables,tablength,"Table::e");
     memoryKK->create_kokkos(d_table->f,h_table->f,ntables,tablength,"Table::f");
@@ -825,7 +866,7 @@ void PairTableRXKokkos<DeviceType>::create_kokkos_tables()
     memoryKK->create_kokkos(d_table->f2,h_table->f2,ntables,tablength,"Table::f2");
   }
 
-  if(tabstyle == BITMAP) {
+  if (tabstyle == BITMAP) {
     int ntable = 1 << tablength;
     memoryKK->create_kokkos(d_table->rsq,h_table->rsq,ntables,ntable,"Table::rsq");
     memoryKK->create_kokkos(d_table->e,h_table->e,ntables,ntable,"Table::e");
@@ -837,7 +878,7 @@ void PairTableRXKokkos<DeviceType>::create_kokkos_tables()
 
 
 
-  for(int i=0; i < ntables; i++) {
+  for (int i=0; i < ntables; i++) {
     Table* tb = &tables[i];
 
     h_table->nshiftbits[i] = tb->nshiftbits;
@@ -846,21 +887,21 @@ void PairTableRXKokkos<DeviceType>::create_kokkos_tables()
     h_table->invdelta[i] = tb->invdelta;
     h_table->deltasq6[i] = tb->deltasq6;
 
-    for(int j = 0; j<h_table->rsq.extent(1); j++)
+    for (int j = 0; j < (int)h_table->rsq.extent(1); j++)
       h_table->rsq(i,j) = tb->rsq[j];
-    for(int j = 0; j<h_table->drsq.extent(1); j++)
+    for (int j = 0; j < (int)h_table->drsq.extent(1); j++)
       h_table->drsq(i,j) = tb->drsq[j];
-    for(int j = 0; j<h_table->e.extent(1); j++)
+    for (int j = 0; j < (int)h_table->e.extent(1); j++)
       h_table->e(i,j) = tb->e[j];
-    for(int j = 0; j<h_table->de.extent(1); j++)
+    for (int j = 0; j < (int)h_table->de.extent(1); j++)
       h_table->de(i,j) = tb->de[j];
-    for(int j = 0; j<h_table->f.extent(1); j++)
+    for (int j = 0; j < (int)h_table->f.extent(1); j++)
       h_table->f(i,j) = tb->f[j];
-    for(int j = 0; j<h_table->df.extent(1); j++)
+    for (int j = 0; j < (int)h_table->df.extent(1); j++)
       h_table->df(i,j) = tb->df[j];
-    for(int j = 0; j<h_table->e2.extent(1); j++)
+    for (int j = 0; j < (int)h_table->e2.extent(1); j++)
       h_table->e2(i,j) = tb->e2[j];
-    for(int j = 0; j<h_table->f2.extent(1); j++)
+    for (int j = 0; j < (int)h_table->f2.extent(1); j++)
       h_table->f2(i,j) = tb->f2[j];
   }
 
@@ -876,14 +917,14 @@ void PairTableRXKokkos<DeviceType>::create_kokkos_tables()
   Kokkos::deep_copy(d_table->deltasq6,h_table->deltasq6);
   d_table_const.deltasq6 = d_table->deltasq6;
 
-  if(tabstyle == LOOKUP) {
+  if (tabstyle == LOOKUP) {
     Kokkos::deep_copy(d_table->e,h_table->e);
     d_table_const.e = d_table->e;
     Kokkos::deep_copy(d_table->f,h_table->f);
     d_table_const.f = d_table->f;
   }
 
-  if(tabstyle == LINEAR) {
+  if (tabstyle == LINEAR) {
     Kokkos::deep_copy(d_table->rsq,h_table->rsq);
     d_table_const.rsq = d_table->rsq;
     Kokkos::deep_copy(d_table->e,h_table->e);
@@ -896,7 +937,7 @@ void PairTableRXKokkos<DeviceType>::create_kokkos_tables()
     d_table_const.df = d_table->df;
   }
 
-  if(tabstyle == SPLINE) {
+  if (tabstyle == SPLINE) {
     Kokkos::deep_copy(d_table->rsq,h_table->rsq);
     d_table_const.rsq = d_table->rsq;
     Kokkos::deep_copy(d_table->e,h_table->e);
@@ -909,7 +950,7 @@ void PairTableRXKokkos<DeviceType>::create_kokkos_tables()
     d_table_const.f2 = d_table->f2;
   }
 
-  if(tabstyle == BITMAP) {
+  if (tabstyle == BITMAP) {
     Kokkos::deep_copy(d_table->rsq,h_table->rsq);
     d_table_const.rsq = d_table->rsq;
     Kokkos::deep_copy(d_table->e,h_table->e);
@@ -970,7 +1011,7 @@ void PairTableRXKokkos<DeviceType>::settings(int narg, char **arg)
   else if (strcmp(arg[0],"bitmap") == 0) tabstyle = BITMAP;
   else error->all(FLERR,"Unknown table style in pair_style command");
 
-  tablength = force->inumeric(FLERR,arg[1]);
+  tablength = utils::inumeric(FLERR,arg[1],false,lmp);
   if (tablength < 2) error->all(FLERR,"Illegal number of pair table entries");
 
   // optional keywords
@@ -994,16 +1035,18 @@ void PairTableRXKokkos<DeviceType>::settings(int narg, char **arg)
   for (int m = 0; m < ntables; m++) free_table(&tables[m]);
   memory->sfree(tables);
   ntables = 0;
-  tables = NULL;
+  tables = nullptr;
 
   if (allocated) {
     memory->destroy(setflag);
 
-    d_table_const.tabindex = d_table->tabindex = typename ArrayTypes<DeviceType>::t_int_2d();
-    h_table->tabindex = typename ArrayTypes<LMPHostType>::t_int_2d();
+    memoryKK->destroy_kokkos(d_table->tabindex,tabindex);
+    d_table_const.tabindex = d_table->tabindex;
+    h_table->tabindex = typename ArrayTypes<LMPHostType>::t_int_2d_lr();
 
-    d_table_const.cutsq = d_table->cutsq = typename ArrayTypes<DeviceType>::t_ffloat_2d();
-    h_table->cutsq = typename ArrayTypes<LMPHostType>::t_ffloat_2d();
+    memoryKK->destroy_kokkos(d_table->cutsq,cutsq);
+    d_table_const.cutsq = d_table->cutsq;
+    h_table->cutsq = typename ArrayTypes<LMPHostType>::t_double_2d_lr();
     allocated = 0;
   }
 }
@@ -1016,16 +1059,22 @@ template<class DeviceType>
 void PairTableRXKokkos<DeviceType>::coeff(int narg, char **arg)
 {
   if (narg != 6 && narg != 7) error->all(FLERR,"Illegal pair_coeff command");
+
+  // get only the KOKKOS version is not derived from this class
+  auto fixes = modify->get_fix_by_style("^rx/kk");
+  if (fixes.size() == 1) {
+    rx_fixKK = FixRxKokkos<DeviceType>::cast(fixes[0]);
+  } else if (fixes.size() > 1) {
+    error->all(FLERR, Error::NOLASTLINE, "More than one fix rx instance defined");
+  }
+  if (!rx_fixKK)
+    error->all(FLERR, Error::NOLASTLINE, "Fix rx not defined or not compatible with pair style");
+
   if (!allocated) allocate();
 
-  bool rx_flag = false;
-  for (int i = 0; i < modify->nfix; i++)
-    if (strncmp(modify->fix[i]->style,"rx",2) == 0) rx_flag = true;
-  if (!rx_flag) error->all(FLERR,"PairTableRX requires a fix rx command.");
-
   int ilo,ihi,jlo,jhi;
-  force->bounds(FLERR,arg[0],atom->ntypes,ilo,ihi);
-  force->bounds(FLERR,arg[1],atom->ntypes,jlo,jhi);
+  utils::bounds(FLERR,arg[0],1,atom->ntypes,ilo,ihi,error);
+  utils::bounds(FLERR,arg[1],1,atom->ntypes,jlo,jhi,error);
 
   int me;
   MPI_Comm_rank(world,&me);
@@ -1036,38 +1085,38 @@ void PairTableRXKokkos<DeviceType>::coeff(int narg, char **arg)
   if (me == 0) read_table(tb,arg[2],arg[3]);
   bcast_table(tb);
 
-  nspecies = atom->nspecies_dpd;
-  if(nspecies==0) error->all(FLERR,"There are no rx species specified.");
-  int n;
-  n = strlen(arg[4]) + 1;
-  site1 = new char[n];
-  strcpy(site1,arg[4]);
+  nspecies = rx_fixKK->get_nspecies();
+  if (nspecies==0) error->all(FLERR,"There are no rx species specified.");
 
-  int ispecies;
-  for (ispecies = 0; ispecies < nspecies; ispecies++){
-    if (strcmp(site1,&atom->dname[ispecies][0]) == 0) break;
-  }
-  if (ispecies == nspecies && strcmp(site1,"1fluid") != 0)
+  // pair_coeff may be used more than once, so release the names of the last one
+
+  delete[] site1;
+  site1 = utils::strdup(arg[4]);
+
+  const auto & species_str_to_species_ind =
+    rx_fixKK->get_species_str_to_species_ind();
+
+  if (species_str_to_species_ind.find(site1) == species_str_to_species_ind.end()
+      && strcmp(site1,"1fluid") != 0) {
     error->all(FLERR,"Site1 name not recognized in pair coefficients");
-
-  n = strlen(arg[5]) + 1;
-  site2 = new char[n];
-  strcpy(site2,arg[5]);
-
-  for (ispecies = 0; ispecies < nspecies; ispecies++){
-    if (strcmp(site2,&atom->dname[ispecies][0]) == 0) break;
   }
-  if (ispecies == nspecies && strcmp(site2,"1fluid") != 0)
+
+  delete[] site2;
+  site2 = utils::strdup(arg[5]);
+
+  if (species_str_to_species_ind.find(site2) == species_str_to_species_ind.end()
+      && strcmp(site2,"1fluid") != 0) {
     error->all(FLERR,"Site2 name not recognized in pair coefficients");
+  }
 
   // set table cutoff
 
-  if (narg == 7) tb->cut = force->numeric(FLERR,arg[6]);
+  if (narg == 7) tb->cut = utils::numeric(FLERR,arg[6],false,lmp);
   else if (tb->rflag) tb->cut = tb->rhi;
   else tb->cut = tb->rfile[tb->ninput-1];
 
   // error check on table parameters
-  // insure cutoff is within table
+  // ensure cutoff is within table
   // for BITMAP tables, file values can be in non-ascending order
 
   if (tb->ninput <= 1) error->one(FLERR,"Invalid pair table length");
@@ -1116,36 +1165,26 @@ void PairTableRXKokkos<DeviceType>::coeff(int narg, char **arg)
   ntables++;
 
   {
-     if ( strcmp(site1,"1fluid") == 0 )
-       isite1 = OneFluidValue;
-     else {
-       isite1 = nspecies;
+    if (strcmp(site1,"1fluid") == 0)
+      isite1 = OneFluidValue;
+    else {
+      try {
+        isite1 = rx_fixKK->get_species_str_to_species_ind().at(site1);
+      } catch (const std::out_of_range &) {
+        error->all(FLERR,"Site1 name not recognized in pair coefficients");
+      }
+    }
 
-       for (int k = 0; k < nspecies; k++){
-         if (strcmp(site1, atom->dname[k]) == 0){
-           isite1 = k;
-           break;
-         }
-       }
-
-       if (isite1 == nspecies) error->all(FLERR,"isite1 == nspecies");
-     }
-
-     if ( strcmp(site2,"1fluid") == 0 )
-       isite2 = OneFluidValue;
-     else {
-       isite2 = nspecies;
-
-       for (int k = 0; k < nspecies; k++){
-         if (strcmp(site2, atom->dname[k]) == 0){
-           isite2 = ispecies;
-           break;
-         }
-       }
-
-       if (isite2 == nspecies)
-         error->all(FLERR,"isite2 == nspecies");
-     }
+    if (strcmp(site2,"1fluid") == 0)
+      isite2 = OneFluidValue;
+    else {
+      try {
+        isite2 = rx_fixKK->get_species_str_to_species_ind().at(site2);
+      }
+      catch (const std::out_of_range &) {
+        error->all(FLERR,"Site2 name not recognized in pair coefficients");
+      }
+    }
   }
 
 }
@@ -1157,11 +1196,13 @@ void PairTableRXKokkos<DeviceType>::coeff(int narg, char **arg)
 template<class DeviceType>
 double PairTableRXKokkos<DeviceType>::init_one(int i, int j)
 {
-  if (setflag[i][j] == 0) error->all(FLERR,"All pair coeffs are not set");
+  if (setflag[i][j] == 0)
+    error->all(FLERR, Error::NOLASTLINE,
+               "All pair coeffs are not set. Status\n" + Info::get_pair_coeff_status(lmp));
 
   tabindex[j][i] = tabindex[i][j];
 
-  if(i<MAX_TYPES_STACKPARAMS+1 && j<MAX_TYPES_STACKPARAMS+1) {
+  if (i<MAX_TYPES_STACKPARAMS+1 && j<MAX_TYPES_STACKPARAMS+1) {
     m_cutsq[j][i] = m_cutsq[i][j] = tables[tabindex[i][j]].cut*tables[tabindex[i][j]].cut;
   }
 
@@ -1172,34 +1213,38 @@ double PairTableRXKokkos<DeviceType>::init_one(int i, int j)
 
 template<class DeviceType>
 double PairTableRXKokkos<DeviceType>::single(int i, int j, int itype, int jtype, double rsq,
-                         double factor_coul, double factor_lj,
+                                             double /*factor_coul*/, double factor_lj,
                          double &fforce)
 {
   int itable;
-  double fraction,value,a,b,phi;
+  KK_FLOAT fraction,value,a,b,phi;
   int tlm1 = tablength - 1;
 
   Table *tb = &tables[tabindex[itype][jtype]];
-  double mixWtSite1_i, mixWtSite1_j;
-  double mixWtSite2_i, mixWtSite2_j;
-  double mixWtSite1old_i, mixWtSite1old_j;
-  double mixWtSite2old_i, mixWtSite2old_j;
+  KK_FLOAT mixWtSite1_i, mixWtSite1_j;
+  KK_FLOAT mixWtSite2_i, mixWtSite2_j;
+  KK_FLOAT mixWtSite1old_i, mixWtSite1old_j;
+  KK_FLOAT mixWtSite2old_i, mixWtSite2old_j;
 
   fraction = 0.0;
   a = 0.0;
   b = 0.0;
 
-  atomKK->k_dvector.template sync<LMPHostType>();
-  typename ArrayTypes<LMPHostType>::t_float_2d_randomread h_dvector =
-    atomKK->k_dvector.view<LMPHostType>();
+  atomKK->k_dvector.sync_host();
+  typename ArrayTypes<LMPHostType>::t_kkfloat_2d_randomread h_dvector =
+    atomKK->k_dvector.view_hostkk();
   getMixingWeights<LMPHostType>(h_dvector,
-      nspecies, isite1, isite2, fractionalWeighting,
-      i,mixWtSite1old_i,mixWtSite2old_i,
-      mixWtSite1_i,mixWtSite2_i);
+                                rx_fixKK->get_k_species_ind_to_atom_prop_ind().view_host(),
+                                rx_fixKK->get_k_species_ind_to_atom_prop_ind_old().view_host(),
+                                isite1, isite2, fractionalWeighting,
+                                i,mixWtSite1old_i,mixWtSite2old_i,
+                                mixWtSite1_i,mixWtSite2_i);
   getMixingWeights<LMPHostType>(h_dvector,
-      nspecies, isite1, isite2, fractionalWeighting,
-      j,mixWtSite1old_j,mixWtSite2old_j,
-      mixWtSite1_j,mixWtSite2_j);
+                                rx_fixKK->get_k_species_ind_to_atom_prop_ind().view_host(),
+                                rx_fixKK->get_k_species_ind_to_atom_prop_ind_old().view_host(),
+                                isite1, isite2, fractionalWeighting,
+                                j,mixWtSite1old_j,mixWtSite2old_j,
+                                mixWtSite1_j,mixWtSite2_j);
 
   if (rsq < tb->innersq) error->one(FLERR,"Pair distance < table inner cutoff");
 
@@ -1210,43 +1255,43 @@ double PairTableRXKokkos<DeviceType>::single(int i, int j, int itype, int jtype,
   } else if (tabstyle == LINEAR) {
     itable = static_cast<int> ((rsq-tb->innersq) * tb->invdelta);
     if (itable >= tlm1) error->one(FLERR,"Pair distance > table outer cutoff");
-    fraction = (rsq - tb->rsq[itable]) * tb->invdelta;
-    value = tb->f[itable] + fraction*tb->df[itable];
-    fforce = factor_lj * value;
+    fraction = static_cast<KK_FLOAT>((rsq - tb->rsq[itable]) * tb->invdelta);
+    value = static_cast<KK_FLOAT>(tb->f[itable]) + fraction*static_cast<KK_FLOAT>(tb->df[itable]);
+    fforce = factor_lj * static_cast<double>(value);
   } else if (tabstyle == SPLINE) {
     itable = static_cast<int> ((rsq-tb->innersq) * tb->invdelta);
     if (itable >= tlm1) error->one(FLERR,"Pair distance > table outer cutoff");
-    b = (rsq - tb->rsq[itable]) * tb->invdelta;
-    a = 1.0 - b;
-    value = a * tb->f[itable] + b * tb->f[itable+1] +
-      ((a*a*a-a)*tb->f2[itable] + (b*b*b-b)*tb->f2[itable+1]) *
-      tb->deltasq6;
-    fforce = factor_lj * value;
+    b = static_cast<KK_FLOAT>((rsq - tb->rsq[itable]) * tb->invdelta);
+    a = static_cast<KK_FLOAT>(1.0) - b;
+    value = a * static_cast<KK_FLOAT>(tb->f[itable]) + b * static_cast<KK_FLOAT>(tb->f[itable+1]) +
+      ((a*a*a-a)*static_cast<KK_FLOAT>(tb->f2[itable]) + (b*b*b-b)*static_cast<KK_FLOAT>(tb->f2[itable+1])) *
+      static_cast<KK_FLOAT>(tb->deltasq6);
+    fforce = factor_lj * static_cast<double>(value);
   } else {
     Pair::union_int_float_t rsq_lookup;
-    rsq_lookup.f = rsq;
+    rsq_lookup.f = static_cast<float>(rsq);
     itable = rsq_lookup.i & tb->nmask;
     itable >>= tb->nshiftbits;
-    fraction = (rsq_lookup.f - tb->rsq[itable]) * tb->drsq[itable];
-    value = tb->f[itable] + fraction*tb->df[itable];
-    fforce = factor_lj * value;
+    fraction = (rsq_lookup.f - static_cast<KK_FLOAT>(tb->rsq[itable])) * static_cast<KK_FLOAT>(tb->drsq[itable]);
+    value = static_cast<KK_FLOAT>(tb->f[itable]) + fraction*static_cast<KK_FLOAT>(tb->df[itable]);
+    fforce = factor_lj * static_cast<double>(value);
   }
 
-  if (isite1 == isite2) fforce = sqrt(mixWtSite1_i*mixWtSite2_j)*fforce;
-  else fforce = (sqrt(mixWtSite1_i*mixWtSite2_j) + sqrt(mixWtSite2_i*mixWtSite1_j))*fforce;
+  if (isite1 == isite2) fforce = sqrt(static_cast<double>(mixWtSite1_i*mixWtSite2_j))*fforce;
+  else fforce = (sqrt(static_cast<double>(mixWtSite1_i*mixWtSite2_j)) + sqrt(static_cast<double>(mixWtSite2_i*mixWtSite1_j)))*fforce;
 
   if (tabstyle == LOOKUP)
-    phi = tb->e[itable];
+    phi = static_cast<KK_FLOAT>(tb->e[itable]);
   else if (tabstyle == LINEAR || tabstyle == BITMAP)
-    phi = tb->e[itable] + fraction*tb->de[itable];
+    phi = static_cast<KK_FLOAT>(tb->e[itable]) + fraction*static_cast<KK_FLOAT>(tb->de[itable]);
   else
-    phi = a * tb->e[itable] + b * tb->e[itable+1] +
-      ((a*a*a-a)*tb->e2[itable] + (b*b*b-b)*tb->e2[itable+1]) * tb->deltasq6;
+    phi = a * static_cast<KK_FLOAT>(tb->e[itable]) + b * static_cast<KK_FLOAT>(tb->e[itable+1]) +
+      ((a*a*a-a)*static_cast<KK_FLOAT>(tb->e2[itable]) + (b*b*b-b)*static_cast<KK_FLOAT>(tb->e2[itable+1])) * static_cast<KK_FLOAT>(tb->deltasq6);
 
-  if (isite1 == isite2) phi = sqrt(mixWtSite1_i*mixWtSite2_j)*phi;
-  else phi = (sqrt(mixWtSite1_i*mixWtSite2_j) + sqrt(mixWtSite2_i*mixWtSite1_j))*phi;
+  if (isite1 == isite2) phi = Kokkos::sqrt(mixWtSite1_i*mixWtSite2_j)*phi;
+  else phi = (Kokkos::sqrt(mixWtSite1_i*mixWtSite2_j) + Kokkos::sqrt(mixWtSite2_i*mixWtSite1_j))*phi;
 
-  return factor_lj*phi;
+  return factor_lj*static_cast<double>(phi);
 }
 
 /* ----------------------------------------------------------------------
@@ -1263,45 +1308,18 @@ void PairTableRXKokkos<DeviceType>::compute_table(Table *tb)
 template<class DeviceType>
 void PairTableRXKokkos<DeviceType>::init_style()
 {
-  neighbor->request(this,instance_me);
   neighflag = lmp->kokkos->neighflag;
-  int irequest = neighbor->nrequest - 1;
-
-  neighbor->requests[irequest]->
-    kokkos_host = Kokkos::Impl::is_same<DeviceType,LMPHostType>::value &&
-    !Kokkos::Impl::is_same<DeviceType,LMPDeviceType>::value;
-  neighbor->requests[irequest]->
-    kokkos_device = Kokkos::Impl::is_same<DeviceType,LMPDeviceType>::value;
-
-  if (neighflag == FULL) {
-    neighbor->requests[irequest]->full = 1;
-    neighbor->requests[irequest]->half = 0;
-  } else if (neighflag == HALF || neighflag == HALFTHREAD) {
-    neighbor->requests[irequest]->full = 0;
-    neighbor->requests[irequest]->half = 1;
-  } else if (neighflag == N2) {
-    neighbor->requests[irequest]->full = 0;
-    neighbor->requests[irequest]->half = 0;
-  } else {
-    error->all(FLERR,"Cannot use chosen neighbor list style with lj/cut/kk");
-  }
-}
-
-template<class DeviceType>
-void PairTableRXKokkos<DeviceType>::cleanup_copy() {
-  // WHY needed: this prevents parent copy from deallocating any arrays
-  allocated = 0;
-  cutsq = NULL;
-  eatom = NULL;
-  vatom = NULL;
-  h_table=NULL; d_table=NULL;
+  auto request = neighbor->add_request(this);
+  request->set_kokkos_host(std::is_same_v<DeviceType,LMPHostType> &&
+                           !std::is_same_v<DeviceType,LMPDeviceType>);
+  request->set_kokkos_device(std::is_same_v<DeviceType,LMPDeviceType>);
+  if (neighflag == FULL) request->enable_full();
 }
 
 namespace LAMMPS_NS {
 template class PairTableRXKokkos<LMPDeviceType>;
-#ifdef KOKKOS_ENABLE_CUDA
+#ifdef LMP_KOKKOS_GPU
 template class PairTableRXKokkos<LMPHostType>;
 #endif
 
 }
-

@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,15 +17,17 @@
 ------------------------------------------------------------------------- */
 
 #include "fix_spring_self.h"
-#include <mpi.h>
-#include <cstring>
+
 #include "atom.h"
-#include "update.h"
 #include "domain.h"
-#include "respa.h"
-#include "memory.h"
 #include "error.h"
-#include "force.h"
+#include "input.h"
+#include "memory.h"
+#include "respa.h"
+#include "update.h"
+#include "variable.h"
+
+#include <cstring>
 
 using namespace LAMMPS_NS;
 using namespace FixConst;
@@ -32,8 +35,7 @@ using namespace FixConst;
 /* ---------------------------------------------------------------------- */
 
 FixSpringSelf::FixSpringSelf(LAMMPS *lmp, int narg, char **arg) :
-  Fix(lmp, narg, arg),
-  xoriginal(NULL)
+  Fix(lmp, narg, arg), xoriginal(nullptr), kstr(nullptr), kval(nullptr)
 {
   if ((narg < 4) || (narg > 5))
     error->all(FLERR,"Illegal fix spring/self command");
@@ -42,10 +44,19 @@ FixSpringSelf::FixSpringSelf(LAMMPS *lmp, int narg, char **arg) :
   scalar_flag = 1;
   global_freq = 1;
   extscalar = 1;
+  energy_global_flag = 1;
   respa_level_support = 1;
+  maxatom = 0;
+  kvar = -1;
 
-  k = force->numeric(FLERR,arg[3]);
-  if (k <= 0.0) error->all(FLERR,"Illegal fix spring/self command");
+  if (utils::strmatch(arg[3], "^v_")) {
+    kstr = utils::strdup(arg[3] + 2);
+    kstyle = NONE;
+  } else {
+    k = utils::numeric(FLERR,arg[3],false,lmp);
+    kstyle = CONSTANT;
+    if (k <= 0.0) error->all(FLERR, 3, "Illegal force constant for fix spring/self command");
+  }
 
   xflag = yflag = zflag = 1;
 
@@ -70,10 +81,10 @@ FixSpringSelf::FixSpringSelf(LAMMPS *lmp, int narg, char **arg) :
   // perform initial allocation of atom-based array
   // register with Atom class
 
-  xoriginal = NULL;
-  grow_arrays(atom->nmax);
-  atom->add_callback(0);
-  atom->add_callback(1);
+  xoriginal = nullptr;
+  FixSpringSelf::grow_arrays(atom->nmax);
+  atom->add_callback(Atom::GROW);
+  atom->add_callback(Atom::RESTART);
 
   // xoriginal = initial unwrapped positions of atoms
 
@@ -94,13 +105,17 @@ FixSpringSelf::FixSpringSelf(LAMMPS *lmp, int narg, char **arg) :
 
 FixSpringSelf::~FixSpringSelf()
 {
+  if (copymode) return;
+
   // unregister callbacks to this fix from Atom class
 
-  atom->delete_callback(id,0);
-  atom->delete_callback(id,1);
+  atom->delete_callback(id,Atom::GROW);
+  atom->delete_callback(id,Atom::RESTART);
 
-  // delete locally stored array
+  // delete locally stored arrays
 
+  delete[] kstr;
+  memory->destroy(kval);
   memory->destroy(xoriginal);
 }
 
@@ -110,7 +125,6 @@ int FixSpringSelf::setmask()
 {
   int mask = 0;
   mask |= POST_FORCE;
-  mask |= THERMO_ENERGY;
   mask |= POST_FORCE_RESPA;
   mask |= MIN_POST_FORCE;
   return mask;
@@ -120,8 +134,30 @@ int FixSpringSelf::setmask()
 
 void FixSpringSelf::init()
 {
-  if (strstr(update->integrate_style,"respa")) {
-    ilevel_respa = ((Respa *) update->integrate)->nlevels-1;
+  // check variable
+
+  if (kstr) {
+    kvar = input->variable->find(kstr);
+    if (kvar < 0)
+      error->all(FLERR, Error::NOLASTLINE, "Variable {} for fix spring/self does not exist", kstr);
+    if (input->variable->equalstyle(kvar)) {
+      kstyle = EQUAL;
+    } else if (input->variable->atomstyle(kvar)) {
+      kstyle = ATOM;
+    } else {
+      error->all(FLERR, Error::NOLASTLINE, "Variable {} for fix spring/self is invalid style",
+                 kstr);
+    }
+  }
+
+
+  if ((kstyle == ATOM) && (atom->nmax > maxatom)) {
+    maxatom = atom->nmax;
+    memory->destroy(kval);
+    memory->create(kval, maxatom, "sprint/self:kval");
+  }
+  if (utils::strmatch(update->integrate_style,"^respa")) {
+    ilevel_respa = (dynamic_cast<Respa *>(update->integrate))->nlevels-1;
     if (respa_level >= 0) ilevel_respa = MIN(respa_level,ilevel_respa);
   }
 }
@@ -130,12 +166,12 @@ void FixSpringSelf::init()
 
 void FixSpringSelf::setup(int vflag)
 {
-  if (strstr(update->integrate_style,"verlet"))
+  if (utils::strmatch(update->integrate_style,"^verlet"))
     post_force(vflag);
   else {
-    ((Respa *) update->integrate)->copy_flevel_f(ilevel_respa);
+    (dynamic_cast<Respa *>(update->integrate))->copy_flevel_f(ilevel_respa);
     post_force_respa(vflag,ilevel_respa,0);
-    ((Respa *) update->integrate)->copy_f_flevel(ilevel_respa);
+    (dynamic_cast<Respa *>(update->integrate))->copy_f_flevel(ilevel_respa);
   }
 }
 
@@ -159,24 +195,59 @@ void FixSpringSelf::post_force(int /*vflag*/)
   double dx,dy,dz;
   double unwrap[3];
 
+  // reallocate kval array if necessary
+
+  if ((kstyle == ATOM) && (atom->nmax > maxatom)) {
+    maxatom = atom->nmax;
+    memory->destroy(kval);
+    memory->create(kval, maxatom, "sprint/self:kval");
+  }
+
   espring = 0.0;
 
-  for (int i = 0; i < nlocal; i++)
-    if (mask[i] & groupbit) {
-      domain->unmap(x[i],image[i],unwrap);
-      dx = unwrap[0] - xoriginal[i][0];
-      dy = unwrap[1] - xoriginal[i][1];
-      dz = unwrap[2] - xoriginal[i][2];
-      if (!xflag) dx = 0.0;
-      if (!yflag) dy = 0.0;
-      if (!zflag) dz = 0.0;
-      f[i][0] -= k*dx;
-      f[i][1] -= k*dy;
-      f[i][2] -= k*dz;
-      espring += k * (dx*dx + dy*dy + dz*dz);
+  if ((kstyle == CONSTANT) || (kstyle == EQUAL)) {
+    // update k if equal style variable
+    if (kstyle == EQUAL) {
+      k = input->variable->compute_equal(kvar);
+      if (k < 0.0)
+        error->all(FLERR, Error::NOLASTLINE,
+                   "Evaluation of {} gave bad value {} for fix spring/self", kstr, k);
     }
+    for (int i = 0; i < nlocal; i++)
+      if (mask[i] & groupbit) {
+        domain->unmap(x[i],image[i],unwrap);
+        dx = unwrap[0] - xoriginal[i][0];
+        dy = unwrap[1] - xoriginal[i][1];
+        dz = unwrap[2] - xoriginal[i][2];
+        if (!xflag) dx = 0.0;
+        if (!yflag) dy = 0.0;
+        if (!zflag) dz = 0.0;
+        f[i][0] -= k*dx;
+        f[i][1] -= k*dy;
+        f[i][2] -= k*dz;
+        espring += k * (dx*dx + dy*dy + dz*dz);
+      }
+    espring *= 0.5;
+  } else {
+    // update kval for kstyle == ATOM
+    input->variable->compute_atom(kvar, igroup, kval, 1, 0);
+    for (int i = 0; i < nlocal; i++)
+      if (mask[i] & groupbit) {
+        domain->unmap(x[i],image[i],unwrap);
+        dx = unwrap[0] - xoriginal[i][0];
+        dy = unwrap[1] - xoriginal[i][1];
+        dz = unwrap[2] - xoriginal[i][2];
+        if (!xflag) dx = 0.0;
+        if (!yflag) dy = 0.0;
+        if (!zflag) dz = 0.0;
+        f[i][0] -= kval[i]*dx;
+        f[i][1] -= kval[i]*dy;
+        f[i][2] -= kval[i]*dz;
+        espring += kval[i] * (dx*dx + dy*dy + dz*dz);
+      }
 
-  espring *= 0.5;
+    espring *= 0.5;
+  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -210,7 +281,8 @@ double FixSpringSelf::compute_scalar()
 
 double FixSpringSelf::memory_usage()
 {
-  double bytes = atom->nmax*3 * sizeof(double);
+  double bytes = (double)atom->nmax*4 * sizeof(double);
+  if (kstyle == ATOM) bytes += (double)atom->nmax * sizeof(double);
   return bytes;
 }
 
@@ -264,6 +336,7 @@ int FixSpringSelf::unpack_exchange(int nlocal, double *buf)
 
 int FixSpringSelf::pack_restart(int i, double *buf)
 {
+  // pack buf[0] this way because other fixes unpack it
   buf[0] = 4;
   buf[1] = xoriginal[i][0];
   buf[2] = xoriginal[i][1];
@@ -280,6 +353,7 @@ void FixSpringSelf::unpack_restart(int nlocal, int nth)
   double **extra = atom->extra;
 
   // skip to Nth set of extra values
+  // unpack the Nth first values this way because other fixes pack them
 
   int m = 0;
   for (int i = 0; i < nth; i++) m += static_cast<int> (extra[nlocal][m]);

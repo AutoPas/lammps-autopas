@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,59 +12,75 @@
 ------------------------------------------------------------------------- */
 
 #ifdef KSPACE_CLASS
-
-KSpaceStyle(ewald/disp,EwaldDisp)
-
+// clang-format off
+KSpaceStyle(ewald/disp,EwaldDisp);
+KSpaceStyle(ewald/disp/dipole,EwaldDisp);
+// clang-format on
 #else
 
 #ifndef LMP_EWALD_DISP_H
 #define LMP_EWALD_DISP_H
 
+#include "ewald_const.h"
 #include "kspace.h"
-#include "math_complex.h"
 
 namespace LAMMPS_NS {
 
-#define EWALD_NORDER        6
-#define EWALD_NFUNCS        4
-#define EWALD_MAX_NSUMS     10
-#define EWALD_NSUMS        {1, 1, 7, 1}
+// total number of k-space sum channels: 1 (coulomb) + 1 (geometric 1/r^6)
+// + 7 (arithmetic 1/r^6 sub-sums) + 1 (dipole)
 
-typedef struct cvector { complex x, y, z; } cvector;
-typedef struct hvector { double x, y, z; } hvector;
-typedef struct kvector { long x, y, z; } kvector;
+static constexpr int EWALD_MAX_NSUMS = 10;
 
 class EwaldDisp : public KSpace {
  public:
   EwaldDisp(class LAMMPS *);
-  ~EwaldDisp();
-  void init();
-  void setup();
-  void settings(int, char **);
-  void compute(int, int);
-  double memory_usage() {return bytes;}
+  ~EwaldDisp() override;
+  void init() override;
+  void setup() override;
+  void settings(int, char **) override;
+  void compute(int, int) override;
+  double memory_usage() override;
 
  private:
-  double unit[6];
-  int function[EWALD_NFUNCS], first_output;
+  double unitk[6];    // 2 pi times inverse box shape (domain->h_inv layout:
+                      // diagonal in [0..2], yz/xz/xy tilt couplings in [3..5])
+  int termflag[EwaldConst::EWALD_NTERMS];    // which k-space terms are enabled
+  int nterms;                                // number of enabled terms
+  int nsums;                                 // number of enabled sum channels
+  int coeff_sums_flag;                       // 1 if coeff_sum[] is up-to-date
+  int first_output;
 
-  int nkvec, nkvec_max, nevec, nevec_max,
-      nbox, nfunctions, nsums, sums;
+  int kcount, kcount_max;    // number of k-vectors in use / allocated
+  int kmax;                  // max k-index in any dimension
+  int nevec, nevec_max;      // size of the per-atom e^(ikr) table
   int peratom_allocate_flag;
   int nmax;
-  double bytes;
-  double gsqmx,q2,b2,M2;
-  double *kenergy, energy_self[EWALD_NFUNCS];
-  double *kvirial, virial_self[EWALD_NFUNCS];
+  double gsqmx, q2, b2, M2;
+  double *kenergy;    // energy prefactors: nterms per k-vector
+  double *kvirial;    // virial prefactors: 6*nterms per k-vector
+  double energy_self[EwaldConst::EWALD_NTERMS];
+  double virial_self[EwaldConst::EWALD_NTERMS];
   double **energy_self_peratom;
   double **virial_self_peratom;
-  cvector *ekr_local;
-  hvector *hvec;
-  kvector *kvec;
+  struct cvector *ekr;    // per-atom powers e^(i*k*r), 2*kmax+1 per atom
+  struct hvector *hvec;   // k-vectors, cartesian components
+  struct kvector *kvec;   // k-vectors, integer indices shifted by kmax
 
   double mumurd2e, dielectric, *B, volume;
-  struct Sum { double x, x2; } sum[EWALD_MAX_NSUMS];
-  complex *cek_local, *cek_global;
+
+  // global sums of dispersion coefficients (x) and their squares (x2) per
+  // sum channel: 0 = charge (unused), 1 = geometric 1/r^6, 2..8 = the seven
+  // arithmetic 1/r^6 sub-sums, 9 = dipole (mu^2)
+
+  struct Sum {
+    double x, x2;
+  } coeff_sum[EWALD_MAX_NSUMS];
+
+  // structure factors: per-processor partial sums and the reduced totals,
+  // nsums channels per k-vector, channel order coulomb, geometric 1/r^6,
+  // arithmetic 1/r^6 (7 channels), dipole (enabled channels only)
+
+  struct complex *sfac, *sfac_all;
 
   double rms(int, double, bigint, double, double, double);
   void reallocate();
@@ -72,103 +88,25 @@ class EwaldDisp : public KSpace {
   void reallocate_atoms();
   void deallocate();
   void deallocate_peratom();
-  void coefficients();
+  void coeffs();
   void init_coeffs();
   void init_coeff_sums();
   void init_self();
   void init_self_peratom();
-  void compute_ek();
+  void eik_dot_r();
   void compute_force();
-  void compute_surface();
   void compute_energy();
   void compute_energy_peratom();
   void compute_virial();
   void compute_virial_dipole();
   void compute_virial_peratom();
-  void compute_slabcorr();
+  void slabcorr();
   double NewtonSolve(double, double, bigint, double, double);
   double f(double, double, bigint, double, double);
   double derivf(double, double, bigint, double, double);
 };
 
-}
+}    // namespace LAMMPS_NS
 
 #endif
 #endif
-
-/* ERROR/WARNING messages:
-
-E: Illegal ... command
-
-Self-explanatory.  Check the input script syntax and compare to the
-documentation for the command.  You can use -echo screen as a
-command-line option when running LAMMPS to see the offending line.
-
-E: Cannot use EwaldDisp with 2d simulation
-
-This is a current restriction of this command.
-
-E: Cannot use non-periodic boundaries with EwaldDisp
-
-For kspace style ewald/disp, all 3 dimensions must have periodic
-boundaries unless you use the kspace_modify command to define a 2d
-slab with a non-periodic z dimension.
-
-E: Incorrect boundaries with slab EwaldDisp
-
-Must have periodic x,y dimensions and non-periodic z dimension to use
-2d slab option with Ewald.
-
-E: KSpace style is incompatible with Pair style
-
-Setting a kspace style requires that a pair style with matching
-long-range Coulombic or dispersion components be used.
-
-E: Unsupported mixing rule in kspace_style ewald/disp
-
-Only geometric mixing is supported.
-
-E: Unsupported order in kspace_style ewald/disp
-
-Only 1/r^6 dispersion or dipole terms are supported.
-
-E: Cannot (yet) use 'electron' units with dipoles
-
-This feature is not yet supported.
-
-E: Cannot use Ewald/disp solver on system with no charge, dipole, or LJ particles
-
-No atoms in system have a non-zero charge or dipole, or are LJ
-particles.  Change charges/dipoles or change options of the kspace
-solver/pair style.
-
-W: System is not charge neutral, net charge = %g
-
-The total charge on all atoms on the system is not 0.0.
-For some KSpace solvers this is only a warning.
-
-E: KSpace accuracy must be > 0
-
-UNDOCUMENTED
-
-E: Must use 'kspace_modify gewald' for uncharged system
-
-UNDOCUMENTED
-
-W: Ewald/disp Newton solver failed, using old method to estimate g_ewald
-
-Self-explanatory. Choosing a different cutoff value may help.
-
-E: KSpace accuracy too low
-
-Requested accuracy must be less than 1.0.
-
-E: Epsilon or sigma reference not set by pair style in ewald/n
-
-The pair style is not providing the needed epsilon or sigma values.
-
-E: Cannot (yet) use kspace slab correction with long-range dipoles and non-neutral systems or per-atom energy
-
-This feature is not yet supported.
-
-*/

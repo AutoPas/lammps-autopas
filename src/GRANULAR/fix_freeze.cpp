@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,7 +13,7 @@
 ------------------------------------------------------------------------- */
 
 #include "fix_freeze.h"
-#include <mpi.h>
+
 #include <cstring>
 #include "atom.h"
 #include "update.h"
@@ -56,27 +57,25 @@ int FixFreeze::setmask()
 
 void FixFreeze::init()
 {
-  // error if more than one freeze fix
+  // error if more than one freeze fix (also with suffix)
   // because accessed by pair style granular and fix gran/diag
 
-  int count = 0;
-  for (int i = 0; i < modify->nfix; i++)
-    if (strcmp(modify->fix[i]->style,"freeze") == 0) count++;
-  if (count > 1) error->all(FLERR,"More than one fix freeze");
+  if (modify->get_fix_by_style("^freeze").size() > 1)
+    error->all(FLERR,"More than one fix freeze");
 }
 
 /* ---------------------------------------------------------------------- */
 
 void FixFreeze::setup(int vflag)
 {
-  if (strstr(update->integrate_style,"verlet"))
+  if (utils::strmatch(update->integrate_style,"^verlet"))
     post_force(vflag);
   else {
-    int nlevels_respa = ((Respa *) update->integrate)->nlevels;
+    int nlevels_respa = (dynamic_cast<Respa *>(update->integrate))->nlevels;
     for (int ilevel = 0; ilevel < nlevels_respa; ilevel++) {
-      ((Respa *) update->integrate)->copy_flevel_f(ilevel);
+      (dynamic_cast<Respa *>(update->integrate))->copy_flevel_f(ilevel);
       post_force_respa(vflag,ilevel,0);
-      ((Respa *) update->integrate)->copy_f_flevel(ilevel);
+      (dynamic_cast<Respa *>(update->integrate))->copy_f_flevel(ilevel);
     }
   }
 }

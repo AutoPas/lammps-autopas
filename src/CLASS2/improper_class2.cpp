@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,28 +17,33 @@
 ------------------------------------------------------------------------- */
 
 #include "improper_class2.h"
-#include <mpi.h>
-#include <cmath>
-#include <cstring>
+
 #include "atom.h"
-#include "neighbor.h"
-#include "update.h"
 #include "comm.h"
+#include "error.h"
 #include "force.h"
 #include "math_const.h"
 #include "memory.h"
-#include "error.h"
+#include "neighbor.h"
+
+#include <cmath>
+#include <cstring>
 
 using namespace LAMMPS_NS;
 using namespace MathConst;
 
-#define SMALL 0.001
-
 /* ---------------------------------------------------------------------- */
 
-ImproperClass2::ImproperClass2(LAMMPS *lmp) : Improper(lmp)
+ImproperClass2::ImproperClass2(LAMMPS *lmp) :
+    Improper(lmp), k0(nullptr), chi0(nullptr), aa_k1(nullptr), aa_k2(nullptr), aa_k3(nullptr),
+    aa_theta0_1(nullptr), aa_theta0_2(nullptr), aa_theta0_3(nullptr), setflag_i(nullptr),
+    setflag_aa(nullptr)
 {
   writedata = 1;
+
+  // the second atom in the quadruplet is the atom of symmetry
+
+  symmatoms[1] = 1;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -151,27 +157,8 @@ void ImproperClass2::compute(int eflag, int vflag)
     // angle error check
 
     for (i = 0; i < 3; i++) {
-      if (costheta[i] == -1.0) {
-        int me;
-        MPI_Comm_rank(world,&me);
-        if (screen) {
-          char str[128];
-          sprintf(str,"Improper problem: %d " BIGINT_FORMAT " "
-                  TAGINT_FORMAT " " TAGINT_FORMAT " "
-                  TAGINT_FORMAT " " TAGINT_FORMAT,
-                  me,update->ntimestep,
-                  atom->tag[i1],atom->tag[i2],atom->tag[i3],atom->tag[i4]);
-          error->warning(FLERR,str,0);
-          fprintf(screen,"  1st atom: %d %g %g %g\n",
-                  me,x[i1][0],x[i1][1],x[i1][2]);
-          fprintf(screen,"  2nd atom: %d %g %g %g\n",
-                  me,x[i2][0],x[i2][1],x[i2][2]);
-          fprintf(screen,"  3rd atom: %d %g %g %g\n",
-                  me,x[i3][0],x[i3][1],x[i3][2]);
-          fprintf(screen,"  4th atom: %d %g %g %g\n",
-                  me,x[i4][0],x[i4][1],x[i4][2]);
-        }
-      }
+      if (costheta[i] == -1.0)
+        problem(FLERR, i1, i2, i3, i4);
     }
 
     for (i = 0; i < 3; i++) {
@@ -525,23 +512,23 @@ void ImproperClass2::allocate()
 
 void ImproperClass2::coeff(int narg, char **arg)
 {
-  if (narg < 2) error->all(FLERR,"Incorrect args for improper coefficients");
+  if (narg < 2) error->all(FLERR,"Incorrect args for improper coefficients" + utils::errorurl(21));
   if (!allocated) allocate();
 
   int ilo,ihi;
-  force->bounds(FLERR,arg[0],atom->nimpropertypes,ilo,ihi);
+  utils::bounds(FLERR,arg[0],1,atom->nimpropertypes,ilo,ihi,error);
 
   int count = 0;
 
   if (strcmp(arg[1],"aa") == 0) {
-    if (narg != 8) error->all(FLERR,"Incorrect args for improper coefficients");
+    if (narg != 8) error->all(FLERR,"Incorrect args for improper coefficients" + utils::errorurl(21));
 
-    double k1_one = force->numeric(FLERR,arg[2]);
-    double k2_one = force->numeric(FLERR,arg[3]);
-    double k3_one = force->numeric(FLERR,arg[4]);
-    double theta0_1_one = force->numeric(FLERR,arg[5]);
-    double theta0_2_one = force->numeric(FLERR,arg[6]);
-    double theta0_3_one = force->numeric(FLERR,arg[7]);
+    double k1_one = utils::numeric(FLERR,arg[2],false,lmp);
+    double k2_one = utils::numeric(FLERR,arg[3],false,lmp);
+    double k3_one = utils::numeric(FLERR,arg[4],false,lmp);
+    double theta0_1_one = utils::numeric(FLERR,arg[5],false,lmp);
+    double theta0_2_one = utils::numeric(FLERR,arg[6],false,lmp);
+    double theta0_3_one = utils::numeric(FLERR,arg[7],false,lmp);
 
     // convert theta0's from degrees to radians
 
@@ -557,10 +544,10 @@ void ImproperClass2::coeff(int narg, char **arg)
     }
 
   } else {
-    if (narg != 3) error->all(FLERR,"Incorrect args for improper coefficients");
+    if (narg != 3) error->all(FLERR,"Incorrect args for improper coefficients" + utils::errorurl(21));
 
-    double k0_one = force->numeric(FLERR,arg[1]);
-    double chi0_one = force->numeric(FLERR,arg[2]);
+    double k0_one = utils::numeric(FLERR,arg[1],false,lmp);
+    double chi0_one = utils::numeric(FLERR,arg[2],false,lmp);
 
     // convert chi0 from degrees to radians
 
@@ -572,7 +559,7 @@ void ImproperClass2::coeff(int narg, char **arg)
     }
   }
 
-  if (count == 0) error->all(FLERR,"Incorrect args for improper coefficients");
+  if (count == 0) error->all(FLERR,"Incorrect args for improper coefficients" + utils::errorurl(21));
 
   for (int i = ilo; i <= ihi; i++)
     if (setflag_i[i] == 1 && setflag_aa[i] == 1) setflag[i] = 1;
@@ -604,15 +591,15 @@ void ImproperClass2::read_restart(FILE *fp)
   allocate();
 
   if (comm->me == 0) {
-    fread(&k0[1],sizeof(double),atom->nimpropertypes,fp);
-    fread(&chi0[1],sizeof(double),atom->nimpropertypes,fp);
+    utils::sfread(FLERR,&k0[1],sizeof(double),atom->nimpropertypes,fp,nullptr,error);
+    utils::sfread(FLERR,&chi0[1],sizeof(double),atom->nimpropertypes,fp,nullptr,error);
 
-    fread(&aa_k1[1],sizeof(double),atom->nimpropertypes,fp);
-    fread(&aa_k2[1],sizeof(double),atom->nimpropertypes,fp);
-    fread(&aa_k3[1],sizeof(double),atom->nimpropertypes,fp);
-    fread(&aa_theta0_1[1],sizeof(double),atom->nimpropertypes,fp);
-    fread(&aa_theta0_2[1],sizeof(double),atom->nimpropertypes,fp);
-    fread(&aa_theta0_3[1],sizeof(double),atom->nimpropertypes,fp);
+    utils::sfread(FLERR,&aa_k1[1],sizeof(double),atom->nimpropertypes,fp,nullptr,error);
+    utils::sfread(FLERR,&aa_k2[1],sizeof(double),atom->nimpropertypes,fp,nullptr,error);
+    utils::sfread(FLERR,&aa_k3[1],sizeof(double),atom->nimpropertypes,fp,nullptr,error);
+    utils::sfread(FLERR,&aa_theta0_1[1],sizeof(double),atom->nimpropertypes,fp,nullptr,error);
+    utils::sfread(FLERR,&aa_theta0_2[1],sizeof(double),atom->nimpropertypes,fp,nullptr,error);
+    utils::sfread(FLERR,&aa_theta0_3[1],sizeof(double),atom->nimpropertypes,fp,nullptr,error);
   }
   MPI_Bcast(&k0[1],atom->nimpropertypes,MPI_DOUBLE,0,world);
   MPI_Bcast(&chi0[1],atom->nimpropertypes,MPI_DOUBLE,0,world);
@@ -851,11 +838,23 @@ double ImproperClass2::dot(double *a, double *b)
 void ImproperClass2::write_data(FILE *fp)
 {
   for (int i = 1; i <= atom->nimpropertypes; i++)
-    fprintf(fp,"%d %g %g\n",i,k0[i],chi0[i]);
+    fprintf(fp,"%d %g %g\n",i,k0[i],chi0[i]*180.0/MY_PI);
 
   fprintf(fp,"\nAngleAngle Coeffs\n\n");
   for (int i = 1; i <= atom->nimpropertypes; i++)
     fprintf(fp,"%d %g %g %g %g %g %g\n",i,aa_k1[i],aa_k2[i],aa_k3[i],
             aa_theta0_1[i]*180.0/MY_PI,aa_theta0_2[i]*180.0/MY_PI,
             aa_theta0_3[i]*180.0/MY_PI);
+}
+
+/* ----------------------------------------------------------------------
+   return ptr to internal members upon request
+------------------------------------------------------------------------ */
+
+void *ImproperClass2::extract(const char *str, int &dim)
+{
+  dim = 1;
+  if (strcmp(str, "k") == 0) return (void *) k0;
+  if (strcmp(str, "chi0") == 0) return (void *) chi0;
+  return nullptr;
 }

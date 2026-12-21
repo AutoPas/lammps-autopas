@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,13 +12,14 @@
 ------------------------------------------------------------------------- */
 
 #ifdef INTEGRATE_CLASS
-
-IntegrateStyle(verlet/kk,VerletKokkos)
-IntegrateStyle(verlet/kk/device,VerletKokkos)
-IntegrateStyle(verlet/kk/host,VerletKokkos)
-
+// clang-format off
+IntegrateStyle(verlet/kk,VerletKokkos);
+IntegrateStyle(verlet/kk/device,VerletKokkos);
+IntegrateStyle(verlet/kk/host,VerletKokkos);
+// clang-format on
 #else
 
+// clang-format off
 #ifndef LMP_VERLET_KOKKOS_H
 #define LMP_VERLET_KOKKOS_H
 
@@ -30,11 +31,13 @@ namespace LAMMPS_NS {
 class VerletKokkos : public Verlet {
  public:
   VerletKokkos(class LAMMPS *, int, char **);
-  ~VerletKokkos() {}
-  void setup(int);
-  void setup_minimal(int);
-  void run(int);
 
+  void setup(int) override;
+  void setup_minimal(int) override;
+  void run(int) override;
+  void force_clear() override;
+
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void operator() (const int& i) const {
     f(i,0) += f_merge_copy(i,0);
@@ -42,18 +45,16 @@ class VerletKokkos : public Verlet {
     f(i,2) += f_merge_copy(i,2);
   }
 
-
  protected:
-  DAT::t_f_array f_merge_copy,f;
+  DAT::t_kkacc_1d_3 f_merge_copy,f;
+  int fuse_force_clear,fuse_integrate;
 
-  void force_clear();
+  void fuse_check(int, int);
+  int overlap_possible();
+  int host_force_styles(uint64_t * = nullptr);
 };
-
 }
 
 #endif
 #endif
 
-/* ERROR/WARNING messages:
-
-*/

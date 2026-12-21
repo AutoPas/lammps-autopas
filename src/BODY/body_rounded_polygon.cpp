@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,21 +17,23 @@
 ------------------------------------------------------------------------- */
 
 #include "body_rounded_polygon.h"
+
+#include "atom.h"
+#include "atom_vec_body.h"
+#include "domain.h"
+#include "error.h"
+#include "graphics.h"
+#include "math_extra.h"
+#include "math_eigen.h"
+#include "memory.h"
+#include "my_pool_chunk.h"
+
 #include <cmath>
 #include <cstring>
-#include "my_pool_chunk.h"
-#include "atom_vec_body.h"
-#include "atom.h"
-#include "force.h"
-#include "domain.h"
-#include "math_extra.h"
-#include "memory.h"
-#include "error.h"
 
 using namespace LAMMPS_NS;
 
-#define EPSILON 1.0e-7
-enum{SPHERE,LINE};           // also in DumpImage
+static constexpr double EPSILON = 1.0e-7;
 
 /* ---------------------------------------------------------------------- */
 
@@ -40,15 +43,13 @@ BodyRoundedPolygon::BodyRoundedPolygon(LAMMPS *lmp, int narg, char **arg) :
   if (narg != 3) error->all(FLERR,"Invalid body rounded/polygon command");
 
   if (domain->dimension != 2)
-    error->all(FLERR,"Atom_style body rounded/polygon "
-               "can only be used in 2d simulations");
+    error->all(FLERR,"Atom_style body rounded/polygon can only be used in 2d simulations");
 
   // nmin and nmax are minimum and maximum number of vertices
 
-  int nmin = force->inumeric(FLERR,arg[1]);
-  int nmax = force->inumeric(FLERR,arg[2]);
-  if (nmin <= 0 || nmin > nmax)
-    error->all(FLERR,"Invalid body rounded/polygon command");
+  nmin = utils::inumeric(FLERR,arg[1],false,lmp);
+  nmax = utils::inumeric(FLERR,arg[2],false,lmp);
+  if (nmin <= 0 || nmin > nmax) error->all(FLERR,"Invalid body rounded/polygon command");
 
   size_forward = 0;
 
@@ -59,14 +60,18 @@ BodyRoundedPolygon::BodyRoundedPolygon(LAMMPS *lmp, int narg, char **arg) :
 
   size_border = 1 + 3*nmax + 2*nmax + 1 + 1;
 
+  // bodies with 1 or 2 vertices store only 2 doubles for edge ends
+
+  const int ndouble_min = (nmin < 3) ? 3*nmin+2+1+1 : 3*nmin+2*nmin+1+1;
+
   // NOTE: need to set appropriate nnbin param for dcp
 
   icp = new MyPoolChunk<int>(1,1);
-  dcp = new MyPoolChunk<double>(3*nmin+2*nmin+1+1,3*nmax+2*nmax+1+1);
+  dcp = new MyPoolChunk<double>(ndouble_min,3*nmax+2*nmax+1+1);
   maxexchange = 1 + 3*nmax+2*nmax+1+1;      // icp max + dcp max
 
-  memory->create(imflag,nmax,"body/rounded/polygon:imflag");
-  memory->create(imdata,nmax,7,"body/nparticle:imdata");
+  memory->create(imflag,2*nmax,"body/rounded/polygon:imflag");
+  memory->create(imdata,2*nmax,9,"body/rounded/polygon:imdata");
 }
 
 /* ---------------------------------------------------------------------- */
@@ -116,7 +121,7 @@ double BodyRoundedPolygon::enclosing_radius(struct AtomVecBody::Bonus *bonus)
 {
   int nvertices = bonus->ivalue[0];
   if (nvertices == 1 || nvertices == 2)
-	return *(bonus->dvalue+3*nsub(bonus)+2);
+        return *(bonus->dvalue+3*nsub(bonus)+2);
   return *(bonus->dvalue + 3*nsub(bonus) + 2*nsub(bonus));
 }
 
@@ -126,7 +131,7 @@ double BodyRoundedPolygon::rounded_radius(struct AtomVecBody::Bonus *bonus)
 {
   int nvertices = bonus->ivalue[0];
   if (nvertices == 1 || nvertices == 2)
-	return *(bonus->dvalue+3*nsub(bonus)+2+1);
+        return *(bonus->dvalue+3*nsub(bonus)+2+1);
   return *(bonus->dvalue + 3*nsub(bonus) + 2*nsub(bonus)+1);
 }
 
@@ -152,39 +157,44 @@ int BodyRoundedPolygon::unpack_border_body(AtomVecBody::Bonus *bonus,
 }
 
 /* ----------------------------------------------------------------------
-   populate bonus data structure with data file values
+   populate bonus data structure with data file values for one body
 ------------------------------------------------------------------------- */
 
 void BodyRoundedPolygon::data_body(int ibonus, int ninteger, int ndouble,
-				   int *ifile, double *dfile)
+                                   int *ifile, double *dfile)
 {
   AtomVecBody::Bonus *bonus = &avec->bonus[ibonus];
 
   // set ninteger, ndouble in bonus and allocate 2 vectors of ints, doubles
 
   if (ninteger != 1)
-    error->one(FLERR,"Incorrect # of integer values in "
-               "Bodies section of data file");
+    error->one(FLERR,"Incorrect # of integer values in Bodies section of data file");
   int nsub = ifile[0];
-  if (nsub < 1)
-    error->one(FLERR,"Incorrect integer value in "
-               "Bodies section of data file");
+  if (nsub < 1) error->one(FLERR,"Incorrect integer value in Bodies section of data file");
 
   // nentries = number of double entries to be read from Body section:
   //   6 for inertia + 3*nsub for vertex coords + 1 for rounded radius
 
   int nentries = 6 + 3*nsub + 1;
   if (ndouble != nentries)
-    error->one(FLERR,"Incorrect # of floating-point values in "
-             "Bodies section of data file");
+    error->one(FLERR,"Incorrect # of floating-point values in Bodies section of data file");
+
+  if (nsub < nmin || nsub > nmax)
+    error->one(FLERR,"Body with {} vertices is outside the range {} to {} of its atom style",
+               nsub, nmin, nmax);
 
   bonus->ninteger = 1;
   bonus->ivalue = icp->get(bonus->iindex);
   bonus->ivalue[0] = nsub;
-  bonus->ndouble = 3*nsub + 2*nsub + 1 + 1;
+  if (nsub < 3) bonus->ndouble = 3*nsub + 2 + 1 + 1;
+  else bonus->ndouble = 3*nsub + 2*nsub + 1 + 1;
   bonus->dvalue = dcp->get(bonus->ndouble,bonus->dindex);
 
   // diagonalize inertia tensor
+  // do not sort the eigenvalues: for a planar body only the xy-block is rotated,
+  //   so the z-axis remains the 3rd principal axis and the orientation is a pure
+  //   rotation around z.  sorting would make z the 1st axis (largest moment) and
+  //   the quaternion a 90 degree tilt that leaks roundoff out of the xy-plane.
 
   double tensor[3][3];
   tensor[0][0] = dfile[0];
@@ -196,9 +206,8 @@ void BodyRoundedPolygon::data_body(int ibonus, int ninteger, int ndouble,
 
   double *inertia = bonus->inertia;
   double evectors[3][3];
-  int ierror = MathExtra::jacobi(tensor,inertia,evectors);
-  if (ierror) error->one(FLERR,
-                         "Insufficient Jacobi rotations for body nparticle");
+  int ierror = MathEigen::jacobi3(tensor,inertia,evectors,0);
+  if (ierror) error->one(FLERR,"Insufficient Jacobi rotations for body rounded/polygon");
 
   // if any principal moment < scaled EPSILON, set to 0.0
 
@@ -239,10 +248,13 @@ void BodyRoundedPolygon::data_body(int ibonus, int ninteger, int ndouble,
   // find the enclosing radius of the body from the maximum displacement
 
   int i,m;
-  double delta[3], rsq, erad, rrad;
-  double erad2 = 0;
+  double rsq,erad,rrad;
+  double delta[3];
+
+  double erad2 = 0.0;
   int j = 6;
   int k = 0;
+
   for (i = 0; i < nsub; i++) {
     delta[0] = dfile[j];
     delta[1] = dfile[j+1];
@@ -256,16 +268,16 @@ void BodyRoundedPolygon::data_body(int ibonus, int ninteger, int ndouble,
     k += 3;
   }
 
-  // .. the next 2*nsub elements are edge ends
+  // the next 2 or 2*nsub elements are edge ends
+  // the final two values are the enclosing radius and rounded radius
+  // set atom->radius = enclosing + rounded radii (except for spheres)
 
-  int nedges;
-  if (nsub == 1) { // spheres
-    nedges = 0;
+  // spheres have just 1 edge
+
+  if (nsub == 1) {
     bonus->dvalue[k] = 0;
-    *(&bonus->dvalue[k]+1) = 0;
+    bonus->dvalue[k+1] = 0;
     k += 2;
-
-    // the last element of bonus->dvalue is the rounded & enclosing radius
 
     rrad = 0.5 * dfile[j];
     bonus->dvalue[k] = rrad;
@@ -276,18 +288,15 @@ void BodyRoundedPolygon::data_body(int ibonus, int ninteger, int ndouble,
 
     atom->radius[bonus->ilocal] = erad;
 
-  } else if (nsub == 2) { // rods
-    nedges = 1;
-    for (i = 0; i < nedges; i++) {
-      bonus->dvalue[k] = 0;
-      *(&bonus->dvalue[k]+1) = 1;
-      k += 2;
-    }
+  // rods have just 1 edge
+
+  } else if (nsub == 2) {
+    bonus->dvalue[k] = 0;
+    bonus->dvalue[k+1] = 1;
+    k += 2;
 
     erad = sqrt(erad2);
     bonus->dvalue[k] = erad;
-
-    // the last element of bonus->dvalue is the rounded radius
 
     rrad = 0.5 * dfile[j];
     k++;
@@ -295,22 +304,19 @@ void BodyRoundedPolygon::data_body(int ibonus, int ninteger, int ndouble,
 
     atom->radius[bonus->ilocal] = erad + rrad;
 
-  } else { // polygons
-    nedges = nsub;
-    for (i = 0; i < nedges; i++) {
+  // polygons have Nsub edges
+
+  } else {
+    for (i = 0; i < nsub; i++) {
       bonus->dvalue[k] = i;
       m = i+1;
-      if (m == nedges) m = 0;
-      *(&bonus->dvalue[k]+1) = m;
+      if (m == nsub) m = 0;
+      bonus->dvalue[k+1] = m;
       k += 2;
     }
 
-    // the next to last element is the enclosing radius
-
     erad = sqrt(erad2);
     bonus->dvalue[k] = erad;
-
-    // the last element of bonus->dvalue is the rounded radius
 
     rrad = 0.5 * dfile[j];
     k++;
@@ -321,21 +327,121 @@ void BodyRoundedPolygon::data_body(int ibonus, int ninteger, int ndouble,
 }
 
 /* ----------------------------------------------------------------------
+   pack data struct for one body into buf for writing to data file
+   if buf is a null pointer, just return buffer size
+------------------------------------------------------------------------- */
+
+int BodyRoundedPolygon::pack_data_body(tagint atomID, int ibonus, double *buf)
+{
+  int m,ilast;
+  double values[3],p[3][3],pdiag[3][3],ispace[3][3];
+
+  AtomVecBody::Bonus *bonus = &avec->bonus[ibonus];
+
+  double *quat = bonus->quat;
+  double *inertia = bonus->inertia;
+  int *ivalue = bonus->ivalue;
+  double *dvalue = bonus->dvalue;
+
+  int nsub = ivalue[0];
+
+  if (buf) {
+
+    // ID ninteger ndouble
+
+    m = 0;
+    buf[m++] = ubuf(atomID).d;
+    buf[m++] = ubuf(1).d;
+    buf[m++] = ubuf(6 + 3*nsub + 1).d;
+
+    // single integer nsub
+
+    buf[m++] = ubuf(nsub).d;
+
+    // 6 moments of inertia
+
+    MathExtra::quat_to_mat(quat,p);
+    MathExtra::times3_diag(p,inertia,pdiag);
+    MathExtra::times3_transpose(pdiag,p,ispace);
+
+    buf[m++] = ispace[0][0];
+    buf[m++] = ispace[1][1];
+    buf[m++] = ispace[2][2];
+    buf[m++] = ispace[0][1];
+    buf[m++] = ispace[0][2];
+    buf[m++] = ispace[1][2];
+
+    // 3*nsub particle coords = displacement from COM in box frame
+
+    for (int i = 0; i < nsub; i++) {
+      MathExtra::matvec(p,&dvalue[3*i],values);
+      buf[m++] = values[0];
+      buf[m++] = values[1];
+      buf[m++] = values[2];
+    }
+
+    // rounded diameter = 2 * last dvalue = rounded radius
+    // for nsub = 1,2: skip one edge and enclosing radius
+    // for nsub > 2: skip Nsub edges and enclosing radius
+
+    if (nsub < 3) ilast = 3*nsub + 2 + 1;
+    else ilast = 3*nsub + 2*nsub + 1;
+    buf[m++] = 2.0 * dvalue[ilast];
+
+  } else m = 3 + 1 + 6 + 3*nsub + 1;
+
+  return m;
+}
+
+/* ----------------------------------------------------------------------
+   write info for one body to data file
+------------------------------------------------------------------------- */
+
+int BodyRoundedPolygon::write_data_body(FILE *fp, double *buf)
+{
+  int m = 0;
+
+  // atomID ninteger ndouble
+
+  utils::print(fp,"{} {} {}\n",ubuf(buf[m]).i,ubuf(buf[m+1]).i,ubuf(buf[m+2]).i);
+  m += 3;
+
+  const int nsub = (int) ubuf(buf[m++]).i;
+  utils::print(fp,"{}\n",nsub);
+
+  // inertia
+
+  utils::print(fp,"{} {} {} {} {} {}\n",
+             buf[m+0],buf[m+1],buf[m+2],buf[m+3],buf[m+4],buf[m+5]);
+  m += 6;
+
+  // nsub vertices
+
+  for (int i = 0; i < nsub; i++, m+=3)
+    utils::print(fp,"{} {} {}\n",buf[m],buf[m+1],buf[m+2]);
+
+  // rounded diameter
+
+  double diameter = buf[m++];
+  utils::print(fp,"{}\n",diameter);
+
+  return m;
+}
+
+/* ----------------------------------------------------------------------
    return radius of body particle defined by ifile/dfile params
    params are ordered as in data file
    called by Molecule class which needs single body size
 ------------------------------------------------------------------------- */
 
 double BodyRoundedPolygon::radius_body(int /*ninteger*/, int ndouble,
-				       int *ifile, double *dfile)
+                                       int *ifile, double *dfile)
 {
   int nsub = ifile[0];
   if (nsub < 1)
-    error->one(FLERR,"Incorrect integer value in "
-               "Bodies section of data file");
+    error->one(FLERR,"Incorrect integer value in Bodies section of data file");
   if (ndouble != 6 + 3*nsub + 1)
-    error->one(FLERR,"Incorrect # of floating-point values in "
-               "Bodies section of data file");
+    error->one(FLERR,"Incorrect # of floating-point values in Bodies section of data file");
 
   // sub-particle coords are relative to body center at (0,0,0)
   // offset = 6 for sub-particle coords
@@ -395,61 +501,100 @@ void BodyRoundedPolygon::output(int ibonus, int m, double *values)
 
 /* ---------------------------------------------------------------------- */
 
-int BodyRoundedPolygon::image(int ibonus, double flag1, double /*flag2*/,
+int BodyRoundedPolygon::image(int ibonus, double flag1, double flag2,
                               int *&ivec, double **&darray)
 {
-  int j;
   double p[3][3];
-  double *x, rrad;
 
+  int nelements = 0;
   AtomVecBody::Bonus *bonus = &avec->bonus[ibonus];
+  const double *const x = atom->x[bonus->ilocal];
+  const double diam = (flag1 <= 0.0) ? 2.0 * rounded_radius(bonus) : flag1;
+
+  MathExtra::quat_to_mat(bonus->quat,p); // get rotation matrix for body frame to box frame
+
   int n = bonus->ivalue[0];
+  if (n == 1) {                 // special case: one vertex -> one sphere
+    imflag[0] = Graphics::SPHERE;
+    // transform body frame position to box frame
+    MathExtra::matvec(p,&bonus->dvalue[0],imdata[0]);
+    // translate and set diameter
+    imdata[0][0] += x[0];
+    imdata[0][1] += x[1];
+    imdata[0][2] = 0.0;
+    imdata[0][3] = diam;
 
-  if (n == 1) {
-    for (int i = 0; i < n; i++) {
-      imflag[i] = SPHERE;
-      MathExtra::quat_to_mat(bonus->quat,p);
-      MathExtra::matvec(p,&bonus->dvalue[3*i],imdata[i]);
-
-      rrad = enclosing_radius(bonus);
-      x = atom->x[bonus->ilocal];
-      imdata[i][0] += x[0];
-      imdata[i][1] += x[1];
-      imdata[i][2] += x[2];
-      if (flag1 <= 0) imdata[i][3] = 2*rrad;
-      else imdata[i][3] = flag1;
-    }
-
+    nelements = 1;
   } else {
 
-    // first end pt of each line
+    // select whether edges or faces or both should be drawn
+    bool edgeflag = true;
+    bool triflag = true;
+    int flag = static_cast<int>(flag2);
+    if (flag == 2) triflag = false;
+    if (flag == 1) edgeflag = false;
 
+    // copy first coordinate of connected lines
     for (int i = 0; i < n; i++) {
-      imflag[i] = LINE;
-      MathExtra::quat_to_mat(bonus->quat,p);
       MathExtra::matvec(p,&bonus->dvalue[3*i],imdata[i]);
-
-      rrad = rounded_radius(bonus);
-      x = atom->x[bonus->ilocal];
       imdata[i][0] += x[0];
       imdata[i][1] += x[1];
-      imdata[i][2] += x[2];
-      if (flag1 <= 0) imdata[i][6] = 2*rrad;
-      else imdata[i][6] = flag1;
+      imdata[i][2] = 0.0;
     }
 
-    // second end pt of each line
+    // add lines to next coordinate and wrap to first
+    if (n == 2) n = 1;          // special case: two vertices -> one rod only
+    if (edgeflag || n == 1) {   // always draw line for rod
+      for (int i = 0; i < n; i++) {
+        // register element type and copy second coordinate
+        imflag[nelements] = Graphics::LINE;
+        int next = nelements + 1;
+        if (next == n) next = 0;
+        imdata[nelements][3] = imdata[next][0];
+        imdata[nelements][4] = imdata[next][1];
+        imdata[nelements][5] = 0.0;
+        imdata[nelements][6] = diam;
+        ++nelements;
+      }
+    }
 
-    for (int i = 0; i < n; i++) {
-      j = i+1;
-      if (j == n) j = 0;
-      imdata[i][3] = imdata[j][0];
-      imdata[i][4] = imdata[j][1];
-      imdata[i][5] = imdata[j][2];
+    if (triflag && (n > 1)) {
+      double center[3] = {0.0, 0.0, 0.0};
+      // copy first outer coordinate
+      for (int i = 0; i < n; i++) {
+        MathExtra::matvec(p,&bonus->dvalue[3*i],imdata[nelements+i]);
+        imdata[nelements+i][0] += x[0];
+        imdata[nelements+i][1] += x[1];
+        imdata[nelements+i][2] = edgeflag ? 0.5*diam : 0.0;
+        center[0] += imdata[nelements+i][0];
+        center[1] += imdata[nelements+i][1];
+        center[2] += imdata[nelements+i][2];
+      }
+      double invn = 1.0/n;
+      center[0] *= invn;
+      center[1] *= invn;
+      center[2] *= invn;
+
+      // construct triangles
+      const int nmax = nelements + n;
+      for (int i = 0; i < n; i++) {
+        // register element type and copy second coordinate with wrap and center
+        imflag[nelements] = Graphics::TRI;
+        int next = nelements + 1;
+        if (next == nmax) next = nmax - n;
+        imdata[nelements][3] = center[0];
+        imdata[nelements][4] = center[1];
+        imdata[nelements][5] = center[2];
+        imdata[nelements][6] = imdata[next][0];
+        imdata[nelements][7] = imdata[next][1];
+        imdata[nelements][8] = edgeflag ? 0.5*diam : 0.0;
+
+        ++nelements;
+      }
     }
   }
 
   ivec = imflag;
   darray = imdata;
-  return n;
+  return nelements;
 }

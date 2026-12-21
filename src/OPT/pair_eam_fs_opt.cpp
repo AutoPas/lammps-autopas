@@ -1,7 +1,7 @@
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -24,11 +24,12 @@
 using namespace LAMMPS_NS;
 
 /* ----------------------------------------------------------------------
-   multiple inheritance from two parent classes
-   invoke constructor of grandparent class, then of each parent
-   inherit optimized compute() from PairEAMOpt
-   inherit everything else from PairEAMFS
+   inherit optimized compute() from PairEAMOpt,
+   select the eam/fs file format as in PairEAMFS
 ------------------------------------------------------------------------- */
 
-PairEAMFSOpt::PairEAMFSOpt(LAMMPS *lmp) :
-  PairEAM(lmp), PairEAMFS(lmp), PairEAMOpt(lmp) {}
+PairEAMFSOpt::PairEAMFSOpt(LAMMPS *lmp) : PairEAMOpt(lmp)
+{
+  fileformat = FS;
+  one_coeff = 1;
+}

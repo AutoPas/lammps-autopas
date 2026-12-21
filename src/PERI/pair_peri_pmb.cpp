@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,58 +17,28 @@
 ------------------------------------------------------------------------- */
 
 #include "pair_peri_pmb.h"
-#include <mpi.h>
-#include <cmath>
-#include <cfloat>
-#include <cstring>
+
 #include "atom.h"
-#include "domain.h"
-#include "lattice.h"
-#include "force.h"
-#include "modify.h"
-#include "fix.h"
-#include "fix_peri_neigh.h"
 #include "comm.h"
-#include "neighbor.h"
-#include "neigh_list.h"
-#include "memory.h"
+#include "domain.h"
 #include "error.h"
+#include "fix_peri_neigh.h"
+#include "force.h"
+#include "info.h"
+#include "lattice.h"
+#include "memory.h"
+#include "neigh_list.h"
+
+#include <cfloat>
+#include <cmath>
 
 using namespace LAMMPS_NS;
 
 /* ---------------------------------------------------------------------- */
 
-PairPeriPMB::PairPeriPMB(LAMMPS *lmp) : Pair(lmp)
+PairPeriPMB::PairPeriPMB(LAMMPS *_lmp) : PairPeri(_lmp)
 {
-  for (int i = 0; i < 6; i++) virial[i] = 0.0;
-  no_virial_fdotr_compute=1;
-
-  ifix_peri = -1;
-
-  nmax = 0;
-  s0_new = NULL;
-
-  kspring = NULL;
-  s00 = NULL;
-  alpha = NULL;
-  cut = NULL;
-}
-
-/* ---------------------------------------------------------------------- */
-
-PairPeriPMB::~PairPeriPMB()
-{
-  if (ifix_peri >= 0) modify->delete_fix("PERI_NEIGH");
-
-  if (allocated) {
-    memory->destroy(setflag);
-    memory->destroy(cutsq);
-    memory->destroy(kspring);
-    memory->destroy(s00);
-    memory->destroy(alpha);
-    memory->destroy(cut);
-    memory->destroy(s0_new);
-  }
+  single_enable = 1;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -91,10 +62,11 @@ void PairPeriPMB::compute(int eflag, int vflag)
 
   double *vfrac = atom->vfrac;
   double *s0 = atom->s0;
+  double *smin = atom->smin;
   double **x0 = atom->x0;
-  double **r0   = ((FixPeriNeigh *) modify->fix[ifix_peri])->r0;
-  tagint **partner = ((FixPeriNeigh *) modify->fix[ifix_peri])->partner;
-  int *npartner = ((FixPeriNeigh *) modify->fix[ifix_peri])->npartner;
+  double **r0   = fix_peri_neigh->r0;
+  tagint **partner = fix_peri_neigh->partner;
+  int *npartner = fix_peri_neigh->npartner;
 
   // lc = lattice constant
   // init_style guarantees it's the same in x, y, and z
@@ -139,7 +111,7 @@ void PairPeriPMB::compute(int eflag, int vflag)
       delx0 = xtmp0 - x0[j][0];
       dely0 = ytmp0 - x0[j][1];
       delz0 = ztmp0 - x0[j][2];
-      if (periodic) domain->minimum_image(delx0,dely0,delz0);
+      if (periodic) domain->minimum_image(FLERR, delx0,dely0,delz0);
       rsq0 = delx0*delx0 + dely0*dely0 + delz0*delz0;
       jtype = type[j];
 
@@ -182,8 +154,10 @@ void PairPeriPMB::compute(int eflag, int vflag)
 
   if (atom->nmax > nmax) {
     memory->destroy(s0_new);
+    memory->destroy(smin_new);
     nmax = atom->nmax;
     memory->create(s0_new,nmax,"pair:s0_new");
+    memory->create(smin_new,nmax,"pair:smin_new");
   }
 
   // loop over my particles and their partners
@@ -200,6 +174,7 @@ void PairPeriPMB::compute(int eflag, int vflag)
     itype = type[i];
     jnum = npartner[i];
     s0_new[i] = DBL_MAX;
+    smin_new[i] = DBL_MAX;
     first = true;
 
     for (jj = 0; jj < jnum; jj++) {
@@ -218,7 +193,7 @@ void PairPeriPMB::compute(int eflag, int vflag)
       delx = xtmp - x[j][0];
       dely = ytmp - x[j][1];
       delz = ztmp - x[j][2];
-      if (periodic) domain->minimum_image(delx,dely,delz);
+      if (periodic) domain->minimum_image(FLERR, delx,dely,delz);
       rsq = delx*delx + dely*dely + delz*delz;
       jtype = type[j];
       delta = cut[itype][jtype];
@@ -227,7 +202,7 @@ void PairPeriPMB::compute(int eflag, int vflag)
 
       // avoid roundoff errors
 
-      if (fabs(dr) < 2.2204e-016) dr = 0.0;
+      if (fabs(dr) < NEAR_ZERO) dr = 0.0;
 
       // scale vfrac[j] if particle j near the horizon
 
@@ -251,12 +226,19 @@ void PairPeriPMB::compute(int eflag, int vflag)
       if (evflag) ev_tally(i,i,nlocal,0,0.5*evdwl,0.0,0.5*fbond*vfrac[i],delx,dely,delz);
 
       // find stretch in bond I-J and break if necessary
-      // use s0 from previous timestep
+      // use the minimum stretch (smin) from the previous timestep to form the
+      // per-bond critical stretch s0 = s00 - alpha*smin (Parks 2008, eq. 9).
+      // Evaluating s00/alpha per bond (instead of collapsing s0 into one
+      // per-particle scalar) is required when these coeffs depend on the type
+      // pair; min(s0_i,s0_j) = s00 - alpha*max(smin_i,smin_j).
 
-      if (stretch > MIN(s0[i],s0[j])) partner[i][jj] = 0;
+      if (stretch > s00[itype][jtype] - alpha[itype][jtype]*MAX(smin[i],smin[j]))
+        partner[i][jj] = 0;
 
-      // update s0 for next timestep
+      // update minimum stretch smin (for breaking) and s0 (for diagnostic
+      // output) for the next timestep
 
+      smin_new[i] = MIN(smin_new[i],stretch);
       if (first)
          s0_new[i] = s00[itype][jtype] - (alpha[itype][jtype] * stretch);
       else
@@ -265,38 +247,14 @@ void PairPeriPMB::compute(int eflag, int vflag)
     }
   }
 
-  // store new s0
-  for (i = 0; i < nlocal; i++) s0[i] = s0_new[i];
-}
-
-/* ----------------------------------------------------------------------
-   allocate all arrays
-------------------------------------------------------------------------- */
-
-void PairPeriPMB::allocate()
-{
-  allocated = 1;
-  int n = atom->ntypes;
-
-  memory->create(setflag,n+1,n+1,"pair:setflag");
-  for (int i = 1; i <= n; i++)
-    for (int j = i; j <= n; j++)
-      setflag[i][j] = 0;
-
-  memory->create(cutsq,n+1,n+1,"pair:cutsq");
-  memory->create(kspring,n+1,n+1,"pair:kspring");
-  memory->create(s00,n+1,n+1,"pair:s00");
-  memory->create(alpha,n+1,n+1,"pair:alpha");
-  memory->create(cut,n+1,n+1,"pair:cut");
-}
-
-/* ----------------------------------------------------------------------
-   global settings
-------------------------------------------------------------------------- */
-
-void PairPeriPMB::settings(int narg, char **/*arg*/)
-{
-  if (narg) error->all(FLERR,"Illegal pair_style command");
+  // store new s0 (diagnostic) and smin (used for bond breaking)
+  // an atom with no surviving bonds keeps the no-breaking sentinel (-DBL_MAX)
+  // so that via the max() in the criterion it cannot trigger breaking of a
+  // neighbor's bond (and so the implied critical stretch stays +infinity)
+  for (i = 0; i < nlocal; i++) {
+    s0[i] = s0_new[i];
+    smin[i] = (smin_new[i] == DBL_MAX) ? -DBL_MAX : smin_new[i];
+  }
 }
 
 /* ----------------------------------------------------------------------
@@ -305,17 +263,17 @@ void PairPeriPMB::settings(int narg, char **/*arg*/)
 
 void PairPeriPMB::coeff(int narg, char **arg)
 {
-  if (narg != 6) error->all(FLERR,"Incorrect args for pair coefficients");
+  if (narg != 6) error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
   if (!allocated) allocate();
 
   int ilo,ihi,jlo,jhi;
-  force->bounds(FLERR,arg[0],atom->ntypes,ilo,ihi);
-  force->bounds(FLERR,arg[1],atom->ntypes,jlo,jhi);
+  utils::bounds(FLERR,arg[0],1,atom->ntypes,ilo,ihi,error);
+  utils::bounds(FLERR,arg[1],1,atom->ntypes,jlo,jhi,error);
 
-  double kspring_one = force->numeric(FLERR,arg[2]);
-  double cut_one = force->numeric(FLERR,arg[3]);
-  double s00_one = force->numeric(FLERR,arg[4]);
-  double alpha_one = force->numeric(FLERR,arg[5]);
+  double kspring_one = utils::numeric(FLERR,arg[2],false,lmp);
+  double cut_one = utils::numeric(FLERR,arg[3],false,lmp);
+  double s00_one = utils::numeric(FLERR,arg[4],false,lmp);
+  double alpha_one = utils::numeric(FLERR,arg[5],false,lmp);
 
   int count = 0;
   for (int i = ilo; i <= ihi; i++) {
@@ -329,7 +287,7 @@ void PairPeriPMB::coeff(int narg, char **arg)
     }
   }
 
-  if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients");
+  if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
 }
 
 /* ----------------------------------------------------------------------
@@ -338,7 +296,9 @@ void PairPeriPMB::coeff(int narg, char **arg)
 
 double PairPeriPMB::init_one(int i, int j)
 {
-  if (setflag[i][j] == 0) error->all(FLERR,"All pair coeffs are not set");
+  if (setflag[i][j] == 0)
+    error->all(FLERR, Error::NOLASTLINE,
+               "All pair coeffs are not set. Status\n" + Info::get_pair_coeff_status(lmp));
 
   kspring[j][i] = kspring[i][j];
   alpha[j][i] = alpha[i][j];
@@ -346,45 +306,6 @@ double PairPeriPMB::init_one(int i, int j)
   cut[j][i] = cut[i][j];
 
   return cut[i][j];
-}
-
-/* ----------------------------------------------------------------------
-   init specific to this pair style
-------------------------------------------------------------------------- */
-
-void PairPeriPMB::init_style()
-{
-  // error checks
-
-  if (!atom->peri_flag)
-    error->all(FLERR,"Pair style peri requires atom style peri");
-  if (atom->map_style == 0)
-    error->all(FLERR,"Pair peri requires an atom map, see atom_modify");
-
-  if (domain->lattice->xlattice != domain->lattice->ylattice ||
-      domain->lattice->xlattice != domain->lattice->zlattice ||
-      domain->lattice->ylattice != domain->lattice->zlattice)
-    error->all(FLERR,"Pair peri lattice is not identical in x, y, and z");
-
-  // if first init, create Fix needed for storing fixed neighbors
-
-  if (ifix_peri == -1) {
-    char **fixarg = new char*[3];
-    fixarg[0] = (char *) "PERI_NEIGH";
-    fixarg[1] = (char *) "all";
-    fixarg[2] = (char *) "PERI_NEIGH";
-    modify->add_fix(3,fixarg);
-    delete [] fixarg;
-  }
-
-  // find associated PERI_NEIGH fix that must exist
-  // could have changed locations in fix list since created
-
-  for (int i = 0; i < modify->nfix; i++)
-    if (strcmp(modify->fix[i]->style,"PERI_NEIGH") == 0) ifix_peri = i;
-  if (ifix_peri == -1) error->all(FLERR,"Fix peri neigh does not exist");
-
-  neighbor->request(this,instance_me);
 }
 
 /* ----------------------------------------------------------------------
@@ -418,14 +339,14 @@ void PairPeriPMB::read_restart(FILE *fp)
   int me = comm->me;
   for (i = 1; i <= atom->ntypes; i++)
     for (j = i; j <= atom->ntypes; j++) {
-      if (me == 0) fread(&setflag[i][j],sizeof(int),1,fp);
+      if (me == 0) utils::sfread(FLERR,&setflag[i][j],sizeof(int),1,fp,nullptr,error);
       MPI_Bcast(&setflag[i][j],1,MPI_INT,0,world);
       if (setflag[i][j]) {
         if (me == 0) {
-          fread(&kspring[i][j],sizeof(double),1,fp);
-          fread(&s00[i][j],sizeof(double),1,fp);
-          fread(&alpha[i][j],sizeof(double),1,fp);
-          fread(&cut[i][j],sizeof(double),1,fp);
+          utils::sfread(FLERR,&kspring[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&s00[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&alpha[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&cut[i][j],sizeof(double),1,fp,nullptr,error);
         }
         MPI_Bcast(&kspring[i][j],1,MPI_DOUBLE,0,world);
         MPI_Bcast(&s00[i][j],1,MPI_DOUBLE,0,world);
@@ -446,9 +367,9 @@ double PairPeriPMB::single(int i, int j, int itype, int jtype, double rsq,
 
   double *vfrac = atom->vfrac;
   double **x0 = atom->x0;
-  double **r0   = ((FixPeriNeigh *) modify->fix[ifix_peri])->r0;
-  tagint **partner = ((FixPeriNeigh *) modify->fix[ifix_peri])->partner;
-  int *npartner = ((FixPeriNeigh *) modify->fix[ifix_peri])->npartner;
+  double **r0   = fix_peri_neigh->r0;
+  tagint **partner = fix_peri_neigh->partner;
+  int *npartner = fix_peri_neigh->npartner;
 
   double lc = domain->lattice->xlattice;
   double half_lc = 0.5*lc;
@@ -457,7 +378,7 @@ double PairPeriPMB::single(int i, int j, int itype, int jtype, double rsq,
   dely0 = x0[i][1] - x0[j][1];
   delz0 = x0[i][2] - x0[j][2];
   int periodic = domain->xperiodic || domain->yperiodic || domain->zperiodic;
-  if (periodic) domain->minimum_image(delx0,dely0,delz0);
+  if (periodic) domain->minimum_image(FLERR, delx0,dely0,delz0);
   rsq0 = delx0*delx0 + dely0*dely0 + delz0*delz0;
 
   d_ij = MIN(0.9*sqrt(rsq0),1.35*lc);
@@ -480,7 +401,7 @@ double PairPeriPMB::single(int i, int j, int itype, int jtype, double rsq,
     if (j < 0) continue;
     if (j == atom->map(partner[i][jj])) {
       dr = r - r0[i][jj];
-      if (fabs(dr) < 2.2204e-016) dr = 0.0;
+      if (fabs(dr) < NEAR_ZERO) dr = 0.0;
       if ( (fabs(r0[i][jj] - sqrt(cutsq[itype][jtype]))) <= half_lc)
         vfrac_scale = (-1.0/(2*half_lc))*(r0[i][jj]) +
           (1.0 + ((sqrt(cutsq[itype][jtype]) - half_lc)/(2*half_lc)));
@@ -493,14 +414,4 @@ double PairPeriPMB::single(int i, int j, int itype, int jtype, double rsq,
   }
 
   return energy;
-}
-
-/* ----------------------------------------------------------------------
-   memory usage of local atom-based arrays
-------------------------------------------------------------------------- */
-
-double PairPeriPMB::memory_usage()
-{
-  double bytes = nmax * sizeof(double);
-  return bytes;
 }

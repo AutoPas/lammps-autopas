@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,30 +17,32 @@
 ------------------------------------------------------------------------- */
 
 #include "pair_dsmc.h"
-#include <mpi.h>
-#include <cmath>
-#include <climits>
+
 #include "atom.h"
 #include "comm.h"
+#include "domain.h"
+#include "error.h"
 #include "force.h"
 #include "memory.h"
-#include "error.h"
-#include "domain.h"
-#include "update.h"
 #include "random_mars.h"
+#include "update.h"
+
+#include <cmath>
 
 using namespace LAMMPS_NS;
 
 /* ---------------------------------------------------------------------- */
 
-PairDSMC::PairDSMC(LAMMPS *lmp) : Pair(lmp)
+PairDSMC::PairDSMC(LAMMPS *lmp) :
+    Pair(lmp), cut(nullptr), sigma(nullptr), particle_list(nullptr), first(nullptr),
+    number(nullptr), V_sigma_max(nullptr)
 {
   single_enable = 0;
 
   total_number_of_collisions = 0;
   max_particles = max_particle_list = 0;
-  next_particle = NULL;
-  random = NULL;
+  next_particle = nullptr;
+  random = nullptr;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -152,9 +155,9 @@ void PairDSMC::compute(int /*eflag*/, int /*vflag*/)
           convert_double_to_equivalent_int(num_of_collisions_double);
 
         if (num_of_collisions > number_of_A)
-          error->warning(FLERR,"Pair dsmc: num_of_collisions > number_of_A",0);
+          error->warning(FLERR,"Pair dsmc: num_of_collisions > number_of_A");
         if (num_of_collisions > number_of_B)
-          error->warning(FLERR,"Pair dsmc: num_of_collisions > number_of_B",0);
+          error->warning(FLERR,"Pair dsmc: num_of_collisions > number_of_B");
 
         // perform collisions on pairs of particles in icell
 
@@ -207,18 +210,18 @@ void PairDSMC::settings(int narg, char **arg)
   if (narg != 6) error->all(FLERR,"Illegal pair_style command");
 
   cut_global = 0.0;
-  max_cell_size = force->numeric(FLERR,arg[0]);
-  seed = force->inumeric(FLERR,arg[1]);
-  weighting = force->numeric(FLERR,arg[2]);
-  T_ref = force->numeric(FLERR,arg[3]);
-  recompute_vsigmamax_stride = force->inumeric(FLERR,arg[4]);
-  vsigmamax_samples = force->inumeric(FLERR,arg[5]);
+  max_cell_size = utils::numeric(FLERR,arg[0],false,lmp);
+  seed = utils::inumeric(FLERR,arg[1],false,lmp);
+  weighting = utils::numeric(FLERR,arg[2],false,lmp);
+  T_ref = utils::numeric(FLERR,arg[3],false,lmp);
+  recompute_vsigmamax_stride = utils::inumeric(FLERR,arg[4],false,lmp);
+  vsigmamax_samples = utils::inumeric(FLERR,arg[5],false,lmp);
 
   // initialize Marsaglia RNG with processor-unique seed
 
   if (max_cell_size <= 0.0) error->all(FLERR,"Illegal pair_style command");
   if (seed <= 0) error->all(FLERR,"Illegal pair_style command");
-  if (random) delete random;
+  delete random;
   random = new RanMars(lmp,seed + comm->me);
 
   kT_ref = force->boltz*T_ref;
@@ -239,17 +242,17 @@ void PairDSMC::settings(int narg, char **arg)
 
 void PairDSMC::coeff(int narg, char **arg)
 {
-  if (narg < 3 || narg > 4) error->all(FLERR,"Incorrect args for pair coefficients");
+  if (narg < 3 || narg > 4) error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
   if (!allocated) allocate();
 
   int ilo,ihi,jlo,jhi;
-  force->bounds(FLERR,arg[0],atom->ntypes,ilo,ihi);
-  force->bounds(FLERR,arg[1],atom->ntypes,jlo,jhi);
+  utils::bounds(FLERR,arg[0],1,atom->ntypes,ilo,ihi,error);
+  utils::bounds(FLERR,arg[1],1,atom->ntypes,jlo,jhi,error);
 
-  double sigma_one = force->numeric(FLERR,arg[2]);
+  double sigma_one = utils::numeric(FLERR,arg[2],false,lmp);
 
   double cut_one = cut_global;
-  if (narg == 4) cut_one = force->numeric(FLERR,arg[3]);
+  if (narg == 4) cut_one = utils::numeric(FLERR,arg[3],false,lmp);
 
   int count = 0;
   for (int i = ilo; i <= ihi; i++) {
@@ -261,7 +264,7 @@ void PairDSMC::coeff(int narg, char **arg)
     }
   }
 
-  if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients");
+  if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
 }
 
 /* ----------------------------------------------------------------------
@@ -270,6 +273,8 @@ void PairDSMC::coeff(int narg, char **arg)
 
 void PairDSMC::init_style()
 {
+  if (!atom->mass) error->all(FLERR, "Pair style dsmc requires per atom type masses");
+
   ncellsx = ncellsy = ncellsz = 1;
   while (((domain->boxhi[0] - domain->boxlo[0])/ncellsx) > max_cell_size)
     ncellsx++;
@@ -282,15 +287,17 @@ void PairDSMC::init_style()
   celly = (domain->boxhi[1] - domain->boxlo[1])/ncellsy;
   cellz = (domain->boxhi[2] - domain->boxlo[2])/ncellsz;
 
-  if (comm->me == 0) {
-    if (screen) fprintf(screen,"DSMC cell size = %g x %g x %g\n",
-                        cellx,celly,cellz);
-    if (logfile) fprintf(logfile,"DSMC cell size = %g x %g x %g\n",
-                         cellx,celly,cellz);
-  }
+  if (comm->me == 0)
+    utils::logmesg(lmp,"DSMC cell size = {} x {} x {}\n",cellx,celly,cellz);
 
   total_ncells = ncellsx*ncellsy*ncellsz;
   vol = cellx*celly*cellz;
+
+  // free storage from a previous init_style() call
+
+  memory->destroy(particle_list);
+  memory->destroy(first);
+  memory->destroy(number);
 
   memory->create(particle_list,atom->ntypes+1,0,"pair:particle_list");
   memory->create(first,atom->ntypes+1,total_ncells,"pair:first");
@@ -345,12 +352,12 @@ void PairDSMC::read_restart(FILE *fp)
   int me = comm->me;
   for (i = 1; i <= atom->ntypes; i++)
     for (j = i; j <= atom->ntypes; j++) {
-      if (me == 0) fread(&setflag[i][j],sizeof(int),1,fp);
+      if (me == 0) utils::sfread(FLERR,&setflag[i][j],sizeof(int),1,fp,nullptr,error);
       MPI_Bcast(&setflag[i][j],1,MPI_INT,0,world);
       if (setflag[i][j]) {
         if (me == 0) {
-          fread(&sigma[i][j],sizeof(double),1,fp);
-          fread(&cut[i][j],sizeof(double),1,fp);
+          utils::sfread(FLERR,&sigma[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&cut[i][j],sizeof(double),1,fp,nullptr,error);
         }
         MPI_Bcast(&sigma[i][j],1,MPI_DOUBLE,0,world);
         MPI_Bcast(&cut[i][j],1,MPI_DOUBLE,0,world);
@@ -367,6 +374,10 @@ void PairDSMC::write_restart_settings(FILE *fp)
   fwrite(&cut_global,sizeof(double),1,fp);
   fwrite(&max_cell_size,sizeof(double),1,fp);
   fwrite(&seed,sizeof(int),1,fp);
+  fwrite(&weighting,sizeof(double),1,fp);
+  fwrite(&T_ref,sizeof(double),1,fp);
+  fwrite(&recompute_vsigmamax_stride,sizeof(int),1,fp);
+  fwrite(&vsigmamax_samples,sizeof(int),1,fp);
   fwrite(&offset_flag,sizeof(int),1,fp);
   fwrite(&mix_flag,sizeof(int),1,fp);
 }
@@ -378,23 +389,33 @@ void PairDSMC::write_restart_settings(FILE *fp)
 void PairDSMC::read_restart_settings(FILE *fp)
 {
   if (comm->me == 0) {
-    fread(&cut_global,sizeof(double),1,fp);
-    fread(&max_cell_size,sizeof(double),1,fp);
-    fread(&seed,sizeof(int),1,fp);
-    fread(&offset_flag,sizeof(int),1,fp);
-    fread(&mix_flag,sizeof(int),1,fp);
+    utils::sfread(FLERR,&cut_global,sizeof(double),1,fp,nullptr,error);
+    utils::sfread(FLERR,&max_cell_size,sizeof(double),1,fp,nullptr,error);
+    utils::sfread(FLERR,&seed,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&weighting,sizeof(double),1,fp,nullptr,error);
+    utils::sfread(FLERR,&T_ref,sizeof(double),1,fp,nullptr,error);
+    utils::sfread(FLERR,&recompute_vsigmamax_stride,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&vsigmamax_samples,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&offset_flag,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&mix_flag,sizeof(int),1,fp,nullptr,error);
   }
 
   MPI_Bcast(&cut_global,1,MPI_DOUBLE,0,world);
   MPI_Bcast(&max_cell_size,1,MPI_DOUBLE,0,world);
   MPI_Bcast(&seed,1,MPI_INT,0,world);
+  MPI_Bcast(&weighting,1,MPI_DOUBLE,0,world);
+  MPI_Bcast(&T_ref,1,MPI_DOUBLE,0,world);
+  MPI_Bcast(&recompute_vsigmamax_stride,1,MPI_INT,0,world);
+  MPI_Bcast(&vsigmamax_samples,1,MPI_INT,0,world);
   MPI_Bcast(&offset_flag,1,MPI_INT,0,world);
   MPI_Bcast(&mix_flag,1,MPI_INT,0,world);
+
+  kT_ref = force->boltz*T_ref;
 
   // initialize Marsaglia RNG with processor-unique seed
   // same seed that pair_style command initially specified
 
-  if (random) delete random;
+  delete random;
   random = new RanMars(lmp,seed + comm->me);
 }
 
@@ -518,4 +539,15 @@ int PairDSMC::convert_double_to_equivalent_int(double input_double)
 
   int output_int = static_cast<int>(input_double + random->uniform());
   return output_int;
+}
+
+/* ---------------------------------------------------------------------- */
+
+double PairDSMC::memory_usage()
+{
+  double bytes = Pair::memory_usage();
+  bytes += (double) max_particles * sizeof(int);                             // next_particle[max_particles]
+  bytes += (double) (atom->ntypes + 1) * max_particle_list * sizeof(int);   // particle_list[ntypes+1][max_particle_list]
+  bytes += (double) (atom->ntypes + 1) * total_ncells * 2 * sizeof(int);    // first + number [ntypes+1][total_ncells]
+  return bytes;
 }

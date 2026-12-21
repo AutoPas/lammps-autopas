@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -14,20 +14,19 @@
 #ifndef LMP_PYTHON_COMPAT_H
 #define LMP_PYTHON_COMPAT_H
 
-// Wrap API changes between Python 2 and 3 using macros
-#if PY_MAJOR_VERSION == 2
-#define PY_INT_FROM_LONG(X) PyInt_FromLong(X)
-#define PY_INT_AS_LONG(X) PyInt_AsLong(X)
-#define PY_STRING_FROM_STRING(X) PyString_FromString(X)
-#define PY_VOID_POINTER(X) PyCObject_FromVoidPtr((void *) X, NULL)
-#define PY_STRING_AS_STRING(X) PyString_AsString(X)
+#include <Python.h>
 
-#elif PY_MAJOR_VERSION == 3
+#if PY_VERSION_HEX < 0x030600f0
+#error Python version 3.6 or later is required by LAMMPS
+#endif
+
+// Wrap API differences between platforms using macros
+#if defined(_MSC_VER) || defined(__MINGW32__)
+#define PY_INT_FROM_LONG(X) PyLong_FromLongLong(X)
+#define PY_INT_AS_LONG(X) PyLong_AsLongLong(X)
+#else
 #define PY_INT_FROM_LONG(X) PyLong_FromLong(X)
 #define PY_INT_AS_LONG(X) PyLong_AsLong(X)
-#define PY_STRING_FROM_STRING(X) PyUnicode_FromString(X)
-#define PY_VOID_POINTER(X) PyCapsule_New((void *) X, NULL, NULL)
-#define PY_STRING_AS_STRING(X) PyUnicode_AsUTF8(X)
 #endif
 
 #endif

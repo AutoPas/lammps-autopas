@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -18,16 +19,18 @@
 ------------------------------------------------------------------------- */
 
 #include "min_hftn.h"
-#include <mpi.h>
-#include <cmath>
-#include <cstring>
+
 #include "atom.h"
+#include "error.h"
 #include "fix_minimize.h"
 #include "modify.h"
 #include "output.h"
 #include "pair.h"
-#include "update.h"
 #include "timer.h"
+#include "update.h"
+
+#include <cmath>
+#include <cstring>
 
 using namespace LAMMPS_NS;
 
@@ -74,34 +77,29 @@ static const double  MIN_ETOL_MAG = 1.0e-8;
    Constructor
 ------------------------------------------------------------------------- */
 
-MinHFTN::MinHFTN(LAMMPS *lmp) : Min(lmp)
+MinHFTN::MinHFTN(LAMMPS *lmp) :
+    Min(lmp), _daAVectors{}, _daExtraAtom{}, _daExtraGlobal{}
 {
   searchflag = 1;
 
   for (int  i = 1; i < NUM_HFTN_ATOM_BASED_VECTORS; i++)
-    _daExtraGlobal[i] = NULL;
+    _daExtraGlobal[i] = nullptr;
   for (int  i = 0; i < NUM_HFTN_ATOM_BASED_VECTORS; i++)
-    _daExtraAtom[i] = NULL;
-
-  _fpPrint = NULL;
-
-  return;
+    _daExtraAtom[i] = nullptr;
 }
 
 /* ----------------------------------------------------------------------
    Destructor
 ------------------------------------------------------------------------- */
 
-MinHFTN::~MinHFTN (void)
+MinHFTN::~MinHFTN()
 {
   for (int  i = 1; i < NUM_HFTN_ATOM_BASED_VECTORS; i++)
-    if (_daExtraGlobal[i] != NULL)
+    if (_daExtraGlobal[i] != nullptr)
       delete [] _daExtraGlobal[i];
   for (int  i = 0; i < NUM_HFTN_ATOM_BASED_VECTORS; i++)
-    if (_daExtraAtom[i] != NULL)
+    if (_daExtraAtom[i] != nullptr)
       delete [] _daExtraAtom[i];
-
-  return;
 }
 
 /* ----------------------------------------------------------------------
@@ -112,18 +110,19 @@ void MinHFTN::init()
 {
   Min::init();
 
+  if (normstyle == MAX)
+    error->all(FLERR,"Incorrect min_modify option");
+
   for (int  i = 1; i < NUM_HFTN_ATOM_BASED_VECTORS; i++) {
-    if (_daExtraGlobal[i] != NULL)
+    if (_daExtraGlobal[i] != nullptr)
       delete [] _daExtraGlobal[i];
-    _daExtraGlobal[i] = NULL;
+    _daExtraGlobal[i] = nullptr;
   }
   for (int  i = 0; i < NUM_HFTN_ATOM_BASED_VECTORS; i++) {
-    if (_daExtraAtom[i] != NULL)
+    if (_daExtraAtom[i] != nullptr)
       delete [] _daExtraAtom[i];
-    _daExtraAtom[i] = NULL;
+    _daExtraAtom[i] = nullptr;
   }
-
-  return;
 }
 
 /* ----------------------------------------------------------------------
@@ -156,8 +155,6 @@ void MinHFTN::setup_style()
         fix_minimize->add_vector (extra_peratom[m]);
     }
   }
-
-  return;
 }
 
 /* ----------------------------------------------------------------------
@@ -190,8 +187,6 @@ void MinHFTN::reset_vectors()
         _daExtraAtom[i][m] = fix_minimize->request_vector (n++);
     }
   }
-
-  return;
 }
 
 /* ----------------------------------------------------------------------
@@ -218,10 +213,8 @@ int MinHFTN::iterate(int)
                                   dFinalEnergy,
                                   dFinalFnorm2);
   modify->min_clearstore();
-  if (bPrintProgress)
-    close_hftn_print_file_();
 
-  return( nStopCode );
+  return nStopCode;
 }
 
 /* ----------------------------------------------------------------------
@@ -250,7 +243,7 @@ int MinHFTN::execute_hftn_(const bool      bPrintProgress,
   dFinalForce2 = dInitialForce2;
 
   if (dInitialForce2 < update->ftol)
-    return( STOP_FORCE_TOL );
+    return STOP_FORCE_TOL;
 
   //---- SAVE ATOM POSITIONS BEFORE AN ITERATION.
   fix_minimize->store_box();
@@ -298,7 +291,7 @@ int MinHFTN::execute_hftn_(const bool      bPrintProgress,
   for (niter = 0; niter < update->nsteps; niter++) {
 
     if (timer->check_timeout(niter))
-      return(Min::TIMEOUT);
+      return Min::TIMEOUT;
 
     (update->ntimestep)++;
 
@@ -312,14 +305,14 @@ int MinHFTN::execute_hftn_(const bool      bPrintProgress,
     int     nStepType;
     double  dStepLength2;
     double  dStepLengthInf;
-    if (compute_inner_cg_step_ (dTrustRadius,
+    if (!compute_inner_cg_step_ (dTrustRadius,
                                 dCgForce2StopTol,
                                 update->max_eval,
                                 bHaveEvaluatedAtX,
                                 dCurrentEnergy, dCurrentForce2,
                                 dNewEnergy, dNewForce2,
                                 nStepType,
-                                dStepLength2, dStepLengthInf) == false) {
+                                dStepLength2, dStepLengthInf)) {
       //---- THERE WAS AN ERROR.  RESTORE TO LAST ACCEPTED STEP.
       if (nextra_global)
         modify->min_step (0.0, _daExtraGlobal[VEC_CG_P]);
@@ -338,7 +331,7 @@ int MinHFTN::execute_hftn_(const bool      bPrintProgress,
       dFinalEnergy = energy_force (0);
       neval++;
       dFinalForce2 = sqrt (fnorm_sqr());
-      return( STOP_ERROR );
+      return STOP_ERROR;
     }
 
     //---- STOP IF THE CURRENT POSITION WAS FOUND TO BE ALREADY GOOD ENOUGH.
@@ -350,7 +343,7 @@ int MinHFTN::execute_hftn_(const bool      bPrintProgress,
                           0.0, 0.0);
       dFinalEnergy = dNewEnergy;
       dFinalForce2 = dNewForce2;
-      return( STOP_FORCE_TOL );
+      return STOP_FORCE_TOL;
     }
 
     //---- COMPUTE THE DIRECTIONAL DERIVATIVE H(x_k) p.
@@ -397,7 +390,7 @@ int MinHFTN::execute_hftn_(const bool      bPrintProgress,
       //---- (IMPLICITLY ACCEPT THE LAST STEP TO THE NEW POINT.)
       dFinalEnergy = dNewEnergy;
       dFinalForce2 = dNewForce2;
-      return( STOP_FORCE_TOL );
+      return STOP_FORCE_TOL;
     }
 
     //---- STOP IF THE ACTUAL ENERGY REDUCTION IS TINY.
@@ -405,7 +398,7 @@ int MinHFTN::execute_hftn_(const bool      bPrintProgress,
       double  dMag = 0.5 * (fabs (dCurrentEnergy) + fabs (dNewEnergy));
       dMag = MAX (dMag, MIN_ETOL_MAG);
       if (   (fabs (dAred) < (update->etol * dMag))
-             || (dStepLengthInf == 0.0) ) {
+             || (dStepLengthInf == 0.0)) {
         if (bPrintProgress)
           hftn_print_line_ (true, niter+1, neval,
                             dNewEnergy, dNewForce2,
@@ -414,7 +407,7 @@ int MinHFTN::execute_hftn_(const bool      bPrintProgress,
         //---- (IMPLICITLY ACCEPT THE LAST STEP TO THE NEW POINT.)
         dFinalEnergy = dNewEnergy;
         dFinalForce2 = dNewForce2;
-        return( STOP_ENERGY_TOL );
+        return STOP_ENERGY_TOL;
       }
     }
 
@@ -528,7 +521,7 @@ int MinHFTN::execute_hftn_(const bool      bPrintProgress,
              || (dTrustRadius <= MACHINE_EPS * MAX (1.0, dXInf))) {
         dFinalEnergy = dCurrentEnergy;
         dFinalForce2 = dCurrentForce2;
-        return( STOP_TR_TOO_SMALL );
+        return STOP_TR_TOO_SMALL;
       }
     }
 
@@ -537,7 +530,7 @@ int MinHFTN::execute_hftn_(const bool      bPrintProgress,
       //---- IF THE LAST STEP WAS REJECTED, THEN REEVALUATE ENERGY AND
       //---- FORCES AT THE OLD POINT SO THE OUTPUT DOES NOT DISPLAY
       //---- THE INCREASED ENERGY OF THE REJECTED STEP.
-      if (bStepAccepted == false) {
+      if (!bStepAccepted) {
         dCurrentEnergy = energy_force (1);
         neval++;
       }
@@ -550,14 +543,14 @@ int MinHFTN::execute_hftn_(const bool      bPrintProgress,
     if (neval >= update->max_eval) {
       dFinalEnergy = dCurrentEnergy;
       dFinalForce2 = dCurrentForce2;
-      return( STOP_MAX_FORCE_EVALS );
+      return STOP_MAX_FORCE_EVALS;
     }
 
   }     //-- END for LOOP OVER niter
 
   dFinalEnergy = dCurrentEnergy;
   dFinalForce2 = dCurrentForce2;
-  return( STOP_MAX_ITER );
+  return STOP_MAX_ITER;
 }
 
 /* ----------------------------------------------------------------------
@@ -631,7 +624,7 @@ bool MinHFTN::compute_inner_cg_step_(const double    dTrustRadius,
   //---- OBTAIN THE ENERGY AND FORCES AT THE INPUT POSITION.
   double  dEnergyAtX = dEnergyAtXin;
   double  dForce2AtX = dForce2AtXin;
-  if (bHaveEvalAtXin == false) {
+  if (!bHaveEvalAtXin) {
     dEnergyAtX = energy_force (0);
     neval++;
     dForce2AtX = sqrt (fnorm_sqr());
@@ -646,7 +639,7 @@ bool MinHFTN::compute_inner_cg_step_(const double    dTrustRadius,
     nStepType = NO_CGSTEP_BECAUSE_F_TOL_SATISFIED;
     dStepLength2 = 0.0;
     dStepLengthInf = 0.0;
-    return( true );
+    return true;
   }
 
   //---- r_0 = -grad  (FIRST SEARCH DIRECTION IS STEEPEST DESCENT)
@@ -763,7 +756,7 @@ bool MinHFTN::compute_inner_cg_step_(const double    dTrustRadius,
 
       nStepType = CGSTEP_NEGATIVE_CURVATURE;
       calc_plengths_using_mpi_ (dStepLength2, dStepLengthInf);
-      return( true );
+      return true;
     }
 
     //---- COMPUTE THE OPTIMAL STEP LENGTH BASED ON THE QUADRATIC CG MODEL.
@@ -819,7 +812,7 @@ bool MinHFTN::compute_inner_cg_step_(const double    dTrustRadius,
     }
     if ((nStepType == CGSTEP_TO_TR) || (nStepType == CGSTEP_TO_DMAX)) {
       calc_plengths_using_mpi_ (dStepLength2, dStepLengthInf);
-      return( true );
+      return true;
     }
 
     dStepLength2 = sqrt (dPnewDotPnew);
@@ -848,7 +841,7 @@ bool MinHFTN::compute_inner_cg_step_(const double    dTrustRadius,
     if (sqrt (dRnewDotRnew) < dForceTol * dR0norm2) {
       nStepType = CGSTEP_NEWTON;
       calc_plengths_using_mpi_ (dStepLength2, dStepLengthInf);
-      return( true );
+      return true;
     }
 
     //---- beta = r_i+1^T r_i+1 / r_i^T r_i
@@ -880,14 +873,14 @@ bool MinHFTN::compute_inner_cg_step_(const double    dTrustRadius,
 
   nStepType = CGSTEP_MAX_INNER_ITERS;
   calc_plengths_using_mpi_ (dStepLength2, dStepLengthInf);
-  return( true );
+  return true;
 }
 
 /* ----------------------------------------------------------------------
    Private method calc_xinf_using_mpi_
 ------------------------------------------------------------------------- */
 
-double MinHFTN::calc_xinf_using_mpi_(void) const
+double MinHFTN::calc_xinf_using_mpi_() const
 {
   double dXInfLocal = 0.0;
   for (int  i = 0; i < nvec; i++)
@@ -910,7 +903,7 @@ double MinHFTN::calc_xinf_using_mpi_(void) const
     }
   }
 
-  return( dXInf );
+  return dXInf;
 }
 
 
@@ -945,7 +938,7 @@ double MinHFTN::calc_dot_prod_using_mpi_(const int  nIx1,
     }
   }
 
-  return( dDot );
+  return dDot;
 }
 
 /* ----------------------------------------------------------------------
@@ -980,7 +973,7 @@ double MinHFTN::calc_grad_dot_v_using_mpi_(const int  nIx) const
     }
   }
 
-  return( dGradDotV );
+  return dGradDotV;
 }
 
 /* ----------------------------------------------------------------------
@@ -1024,8 +1017,6 @@ void MinHFTN::calc_dhd_dd_using_mpi_(double &  dDHD,
   }
   dDHD = daDots[0];
   dDD  = daDots[1];
-
-  return;
 }
 
 /* ----------------------------------------------------------------------
@@ -1074,8 +1065,6 @@ void MinHFTN::calc_ppnew_pdold_using_mpi_(double &  dPnewDotPnew,
 
   dPnewDotPnew = daDots[0];
   dPoldDotD    = daDots[1];
-
-  return;
 }
 
 /* ----------------------------------------------------------------------
@@ -1118,7 +1107,6 @@ void MinHFTN::calc_plengths_using_mpi_(double &  dStepLength2,
 
   dStepLength2 = sqrt (dPP);
   dStepLengthInf = dPInf;
-  return;
 }
 
 /* ----------------------------------------------------------------------
@@ -1138,12 +1126,12 @@ bool MinHFTN::step_exceeds_TR_(const double    dTrustRadius,
   if (dPnewNorm2 > dTrustRadius) {
     dTau = compute_to_tr_ (dPP, dPD, dDD, dTrustRadius,
                            false, 0.0, 0.0, 0.0);
-    return( true );
+    return true;
   }
 
   //---- STEP LENGTH IS NOT TOO LONG.
   dTau = 0.0;
-  return( false );
+  return false;
 }
 
 /* ----------------------------------------------------------------------
@@ -1156,7 +1144,7 @@ bool MinHFTN::step_exceeds_TR_(const double    dTrustRadius,
                               which calls fix_box_relax->max_alpha
 ------------------------------------------------------------------------- */
 
-bool MinHFTN::step_exceeds_DMAX_(void) const
+bool MinHFTN::step_exceeds_DMAX_() const
 {
   double  dAlpha = dmax * sqrt((double) _nNumUnknowns);
 
@@ -1166,7 +1154,7 @@ bool MinHFTN::step_exceeds_DMAX_(void) const
   double  dPInf;
   MPI_Allreduce (&dPInfLocal, &dPInf, 1, MPI_DOUBLE, MPI_MAX, world);
   if (dPInf > dmax)
-    return( true );
+    return true;
   if (dPInf > MACHINE_EPS)
     dAlpha = MIN (dAlpha, dmax / dPInf);
 
@@ -1179,7 +1167,7 @@ bool MinHFTN::step_exceeds_DMAX_(void) const
         dPInfLocal = MAX (dPInfLocal, fabs (pAtom[i]));
       MPI_Allreduce (&dPInfLocal, &dPInf, 1, MPI_DOUBLE, MPI_MAX, world);
       if (dPInf > extra_max[m])
-        return( true );
+        return true;
       if (dPInf > MACHINE_EPS)
         dAlpha = MIN (dAlpha, extra_max[m] / dPInf);
     }
@@ -1191,11 +1179,11 @@ bool MinHFTN::step_exceeds_DMAX_(void) const
     //---- IS TOO LONG.  PROPOSED DISTANCE IS ESTIMATED BY |P|_INF.
     double  dAlphaExtra = modify->max_alpha (_daExtraGlobal[VEC_CG_P]);
     if (dAlphaExtra < dAlpha)
-      return( true );
+      return true;
   }
 
   //---- STEP LENGTH IS NOT TOO LONG.
-  return( false );
+  return false;
 }
 
 /* ----------------------------------------------------------------------
@@ -1226,7 +1214,6 @@ void MinHFTN::adjust_step_to_tau_(const double tau)
         pAtom[i] = d1Atom[i] + (tau * dAtom[i]);
     }
   }
-  return;
 }
 
 /* ----------------------------------------------------------------------
@@ -1262,9 +1249,9 @@ double MinHFTN::compute_to_tr_(const double  dPP,
 
   //---- CHECK FOR ERRONEOUS DATA.
   if (   (dDD <= 0.0) || (dPP < 0.0) || (dTrustRadius < 0.0)
-         || (dTrustRadius * dTrustRadius < dPP) ) {
+         || (dTrustRadius * dTrustRadius < dPP)) {
     printf ("HFTN internal error - bad data given to compute_to_tr_()\n");
-    return( 0.0 );
+    return 0.0;
   }
 
   double  dTRsqrd = dTrustRadius * dTrustRadius;
@@ -1275,8 +1262,8 @@ double MinHFTN::compute_to_tr_(const double  dPP,
   double  dRootPos = (-dPD + dDiscr) / dDD;
   double  dRootNeg = (-dPD - dDiscr) / dDD;
 
-  if (bConsiderBothRoots == false)
-    return( dRootPos );
+  if (!bConsiderBothRoots)
+    return dRootPos;
 
   //---- EVALUATE THE CG OBJECTIVE FUNCTION FOR EACH ROOT.
   double  dTmpTerm = dGradDotD + dPdotHD;
@@ -1284,9 +1271,9 @@ double MinHFTN::compute_to_tr_(const double  dPP,
   double  dCgRedNeg = (dRootNeg * dTmpTerm) + (0.5 * dRootNeg*dRootNeg * dDHD);
 
   if ((-dCgRedPos) > (-dCgRedNeg))
-    return( dRootPos );
+    return dRootPos;
   else
-    return( dRootNeg );
+    return dRootNeg;
 }
 
 /* ----------------------------------------------------------------------
@@ -1597,31 +1584,23 @@ void MinHFTN::evaluate_dir_der_(const bool      bUseForwardDiffs,
       neval++;
     }
   }
-
-  return;
 }
 
 /* ----------------------------------------------------------------------
    Private method open_hftn_print_file_
 ------------------------------------------------------------------------- */
 
-void MinHFTN::open_hftn_print_file_(void)
+void MinHFTN::open_hftn_print_file_()
 {
   int  nMyRank;
   MPI_Comm_rank (world, &nMyRank);
 
-  char  szTmp[50];
-  sprintf (szTmp, "progress_MinHFTN_%d.txt", nMyRank);
-  _fpPrint = fopen (szTmp, "w");
-  if (_fpPrint == NULL) {
-    printf ("*** MinHFTN cannot open file '%s'\n", szTmp);
-    printf ("*** continuing...\n");
-    return;
-  }
+  auto szTmp = fmt::format("progress_MinHFTN_{}.txt", nMyRank);
+  _fpPrint = fopen(szTmp.c_str(), "w");
+  if (_fpPrint == nullptr) return;
 
   fprintf (_fpPrint, "  Iter   Evals      Energy         |F|_2"
            "    Step   TR used    |step|_2      ared      pred\n");
-  return;
 }
 
 /* ----------------------------------------------------------------------
@@ -1650,7 +1629,7 @@ void MinHFTN::hftn_print_line_(const bool    bIsStepAccepted,
   const char  sFormatR[]
     = "r %4d   %5d  %14.8f  %11.5e  %3s  %9.3e   %8.2e  %10.3e %10.3e\n";
 
-  if (_fpPrint == NULL)
+  if (_fpPrint == nullptr)
     return;
 
   char  sStepType[4];
@@ -1687,15 +1666,5 @@ void MinHFTN::hftn_print_line_(const bool    bIsStepAccepted,
   }
 
   fflush (_fpPrint);
-  return;
 }
 
-/* ----------------------------------------------------------------------
-   Private method close_hftn_print_file_
-------------------------------------------------------------------------- */
-
-void MinHFTN::close_hftn_print_file_(void)
-{
-  if (_fpPrint != NULL) fclose (_fpPrint);
-  return;
-}

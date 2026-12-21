@@ -29,10 +29,9 @@ class DPD : public BaseDPD<numtyp, acctyp> {
   /// Clear any previous data and set up for a new LAMMPS run
   /** \param max_nbors initial number of rows in the neighbor matrix
     * \param cell_size cutoff + skin
-    * \param gpu_split fraction of particles handled by device
     *
     * Returns:
-    * -  0 if successfull
+    * -  0 if successful
     * - -1 if fix gpu not found
     * - -3 if there is an out of memory error
     * - -4 if the GPU library was not compiled for GPU
@@ -41,7 +40,7 @@ class DPD : public BaseDPD<numtyp, acctyp> {
            double **host_gamma, double **host_sigma, double **host_cut,
            double *host_special_lj, bool tstat_only, const int nlocal,
            const int nall, const int max_nbors, const int maxspecial,
-           const double cell_size, const double gpu_split, FILE *screen);
+           const double cell_size, FILE *screen);
 
   /// Clear all host and device data
   /** \note This is called at the beginning of the init() routine **/
@@ -65,7 +64,7 @@ class DPD : public BaseDPD<numtyp, acctyp> {
   UCL_D_Vec<numtyp> cutsq;
 
   /// Special LJ values
-  UCL_D_Vec<numtyp> sp_lj;
+  UCL_D_Vec<numtyp> sp_lj, sp_sqrt;
 
   /// If atom type constants fit in shared memory, use fast kernels
   bool shared_types;
@@ -78,7 +77,7 @@ class DPD : public BaseDPD<numtyp, acctyp> {
 
  private:
   bool _allocated;
-  void loop(const bool _eflag, const bool _vflag);
+  int loop(const int eflag, const int vflag);
 };
 
 }

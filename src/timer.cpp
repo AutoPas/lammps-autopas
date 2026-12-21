@@ -1,7 +1,7 @@
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,92 +12,28 @@
 ------------------------------------------------------------------------- */
 
 #include "timer.h"
-#include <mpi.h>
-#include <cstring>
-#include <cstdlib>
+
 #include "comm.h"
 #include "error.h"
-#include "force.h"
+#include "tokenizer.h"
 
-#ifdef _WIN32
-#include <windows.h>
-#include <stdint.h> // <cstdint> requires C++-11
-#else
-#include <sys/time.h>
-#include <sys/resource.h>
-#endif
-
+#include <array>
+#include <cmath>
 #include <ctime>
 
 using namespace LAMMPS_NS;
 
-// convert a timespec ([[HH:]MM:]SS) to seconds
-// the strings "off" and "unlimited" result in -1;
-
-static double timespec2seconds(char *timespec)
-{
-  double vals[3];
-  char *num;
-  int i = 0;
-
-  // first handle allowed textual inputs
-  if (strcmp(timespec,"off") == 0) return -1;
-  if (strcmp(timespec,"unlimited") == 0) return -1;
-
-  vals[0] = vals[1] = vals[2] = 0;
-
-  num = strtok(timespec,":");
-  while ((num != NULL) && (i < 3)) {
-    vals[i] = atoi(num);
-    ++i;
-    num = strtok(NULL,":");
-  }
-
-  if (i == 3) return (vals[0]*60 + vals[1])*60 + vals[2];
-  else if (i == 2) return vals[0]*60 + vals[1];
-  else return vals[0];
-}
-
-// Return the CPU time for the current process in seconds very
-// much in the same way as MPI_Wtime() returns the wall time.
-
-static double CPU_Time()
-{
-  double rv = 0.0;
-
-#ifdef _WIN32
-
-  // from MSD docs.
-  FILETIME ct,et,kt,ut;
-  union { FILETIME ft; uint64_t ui; } cpu;
-  if (GetProcessTimes(GetCurrentProcess(),&ct,&et,&kt,&ut)) {
-    cpu.ft = ut;
-    rv = cpu.ui * 0.0000001;
-  }
-
-#else /* ! _WIN32 */
-
-  struct rusage ru;
-  if (getrusage(RUSAGE_SELF, &ru) == 0) {
-    rv = (double) ru.ru_utime.tv_sec;
-    rv += (double) ru.ru_utime.tv_usec * 0.000001;
-  }
-
-#endif /* ! _WIN32 */
-
-  return rv;
-}
-
 /* ---------------------------------------------------------------------- */
 
-Timer::Timer(LAMMPS *lmp) : Pointers(lmp)
+Timer::Timer(LAMMPS *_lmp) : Pointers(_lmp)
 {
   _level = NORMAL;
-  _sync  = OFF;
-  _timeout = -1;
-  _s_timeout = -1;
+  _sync = OFF;
+  _timeout = -1.0;
+  _s_timeout = -1.0;
   _checkfreq = 10;
   _nextcheck = -1;
+  timeout_start = platform::walltime();
   this->_stamp(RESET);
 }
 
@@ -115,22 +51,22 @@ void Timer::init()
 
 void Timer::_stamp(enum ttype which)
 {
-  double current_cpu=0.0, current_wall=0.0;
+  double current_cpu = 0.0, current_wall = 0.0;
 
-  if (_level > NORMAL) current_cpu = CPU_Time();
-  current_wall = MPI_Wtime();
+  if (_level > NORMAL) current_cpu = platform::cputime();
+  current_wall = platform::walltime();
 
   if ((which > TOTAL) && (which < NUM_TIMER)) {
     const double delta_cpu = current_cpu - previous_cpu;
     const double delta_wall = current_wall - previous_wall;
 
-    cpu_array[which]  += delta_cpu;
+    cpu_array[which] += delta_cpu;
     wall_array[which] += delta_wall;
-    cpu_array[ALL]    += delta_cpu;
-    wall_array[ALL]   += delta_wall;
+    cpu_array[ALL] += delta_cpu;
+    wall_array[ALL] += delta_wall;
   }
 
-  previous_cpu  = current_cpu;
+  previous_cpu = current_cpu;
   previous_wall = current_wall;
 
   if (which == RESET) {
@@ -141,12 +77,16 @@ void Timer::_stamp(enum ttype which)
 
   if (_sync) {
     MPI_Barrier(world);
-    if (_level > NORMAL) current_cpu = CPU_Time();
-    current_wall = MPI_Wtime();
+    if (_level > NORMAL) current_cpu = platform::cputime();
+    current_wall = platform::walltime();
 
-    cpu_array[SYNC]  += current_cpu - previous_cpu;
-    wall_array[SYNC] += current_wall - previous_wall;
-    previous_cpu  = current_cpu;
+    const double delta_cpu = current_cpu - previous_cpu;
+    const double delta_wall = current_wall - previous_wall;
+    cpu_array[SYNC] += delta_cpu;
+    wall_array[SYNC] += delta_wall;
+    cpu_array[ALL] += delta_cpu;
+    wall_array[ALL] += delta_wall;
+    previous_cpu = current_cpu;
     previous_wall = current_wall;
   }
 }
@@ -155,18 +95,18 @@ void Timer::_stamp(enum ttype which)
 
 void Timer::barrier_start()
 {
-  double current_cpu=0.0, current_wall=0.0;
+  double current_cpu = 0.0, current_wall = 0.0;
 
   MPI_Barrier(world);
 
   if (_level < LOOP) return;
 
-  current_cpu = CPU_Time();
-  current_wall = MPI_Wtime();
+  current_cpu = platform::cputime();
+  current_wall = platform::walltime();
 
-  cpu_array[TOTAL]  = current_cpu;
+  cpu_array[TOTAL] = current_cpu;
   wall_array[TOTAL] = current_wall;
-  previous_cpu  = current_cpu;
+  previous_cpu = current_cpu;
   previous_wall = current_wall;
 }
 
@@ -174,33 +114,33 @@ void Timer::barrier_start()
 
 void Timer::barrier_stop()
 {
-  double current_cpu=0.0, current_wall=0.0;
+  double current_cpu = 0.0, current_wall = 0.0;
 
   MPI_Barrier(world);
 
   if (_level < LOOP) return;
 
-  current_cpu = CPU_Time();
-  current_wall = MPI_Wtime();
+  current_cpu = platform::cputime();
+  current_wall = platform::walltime();
 
-  cpu_array[TOTAL]  = current_cpu - cpu_array[TOTAL];
+  cpu_array[TOTAL] = current_cpu - cpu_array[TOTAL];
   wall_array[TOTAL] = current_wall - wall_array[TOTAL];
 }
 
 /* ---------------------------------------------------------------------- */
 
-double Timer::cpu(enum ttype which)
+double Timer::cpu(enum ttype which) const
 {
-  double current_cpu = CPU_Time();
+  double current_cpu = platform::cputime();
   return (current_cpu - cpu_array[which]);
 }
 
 /* ---------------------------------------------------------------------- */
 
-double Timer::elapsed(enum ttype which)
+double Timer::elapsed(enum ttype which) const
 {
   if (_level == OFF) return 0.0;
-  double current_wall = MPI_Wtime();
+  double current_wall = platform::walltime();
   return (current_wall - wall_array[which]);
 }
 
@@ -231,18 +171,17 @@ void Timer::print_timeout(FILE *fp)
   // format timeout setting
   if (_timeout > 0) {
     // time since init_timeout()
-    const double d = MPI_Wtime() - timeout_start;
+    const double d = platform::walltime() - timeout_start;
     // remaining timeout in seconds
-    int s = _timeout - d;
+    int s = (int) (_timeout - d);
     // remaining 1/100ths of seconds
-    const int hs = 100*((_timeout - d) -  s);
+    const int hs = static_cast<int>(100.0 * ((_timeout - d) - s));
     // breaking s down into second/minutes/hours
     const int seconds = s % 60;
-    s  = (s - seconds) / 60;
+    s = (s - seconds) / 60;
     const int minutes = s % 60;
     const int hours = (s - minutes) / 60;
-    fprintf(fp,"  Walltime left : %d:%02d:%02d.%02d\n",
-            hours,minutes,seconds,hs);
+    fprintf(fp, "  Walltime left : %d:%02d:%02d.%02d\n", hours, minutes, seconds, hs);
   }
 }
 
@@ -250,16 +189,15 @@ void Timer::print_timeout(FILE *fp)
 
 bool Timer::_check_timeout()
 {
-  double walltime = MPI_Wtime() - timeout_start;
-  // broadcast time to insure all ranks act the same.
-  MPI_Bcast(&walltime,1,MPI_DOUBLE,0,world);
+  double walltime = platform::walltime() - timeout_start;
+  // broadcast time to ensure all ranks act the same.
+  MPI_Bcast(&walltime, 1, MPI_DOUBLE, 0, world);
 
   if (walltime < _timeout) {
     _nextcheck += _checkfreq;
     return false;
   } else {
-    if (comm->me == 0)
-      error->warning(FLERR,"Wall time limit reached");
+    if (comm->me == 0) error->warning(FLERR, "Wall time limit reached");
     _timeout = 0.0;
     return true;
   }
@@ -268,63 +206,83 @@ bool Timer::_check_timeout()
 /* ---------------------------------------------------------------------- */
 double Timer::get_timeout_remain()
 {
-  return (_timeout < 0.0) ? 0.0 : _timeout + timeout_start - MPI_Wtime();
+  // without a time limit there is no remaining time to report, and the start
+  // of the limit is not set before init_timeout() has run
+  if (_timeout < 0.0) return 0.0;
+
+  double remain = _timeout + timeout_start - platform::walltime();
+  // never report a negative remaining time.
+  if (remain < 0.0) remain = 0.0;
+  return remain;
 }
 
 /* ----------------------------------------------------------------------
    modify parameters of the Timer class
 ------------------------------------------------------------------------- */
-static const char *timer_style[] = { "off", "loop", "normal", "full" };
-static const char *timer_mode[]  = { "nosync", "(dummy)", "sync" };
-static const char  timer_fmt[]   = "New timer settings: style=%s  mode=%s  timeout=%s\n";
+namespace {
+// NOLINTBEGIN
+const std::array<const std::string, Timer::NUMLVL> timer_style = {"off", "loop", "normal", "full"};
+const std::array<const std::string, 3> timer_mode = {"nosync", "(dummy)", "sync"};
+// NOLINTEND
+}    // namespace
 
 void Timer::modify_params(int narg, char **arg)
 {
   int iarg = 0;
   while (iarg < narg) {
-    if (strcmp(arg[iarg],timer_style[OFF])           == 0) {
+    const std::string argstr = arg[iarg];
+    if (timer_style[OFF] == argstr) {
       _level = OFF;
-    } else if (strcmp(arg[iarg],timer_style[LOOP]) == 0) {
+    } else if (timer_style[LOOP] == argstr) {
       _level = LOOP;
-    } else if (strcmp(arg[iarg],timer_style[NORMAL]) == 0) {
+    } else if (timer_style[NORMAL] == argstr) {
       _level = NORMAL;
-    } else if (strcmp(arg[iarg],timer_style[FULL])   == 0) {
+    } else if (timer_style[FULL] == argstr) {
       _level = FULL;
-    } else if (strcmp(arg[iarg],timer_mode[OFF])     == 0) {
-      _sync  = OFF;
-    } else if (strcmp(arg[iarg],timer_mode[NORMAL])  == 0) {
-      _sync  = NORMAL;
-    } else if (strcmp(arg[iarg],"timeout") == 0) {
+    } else if (timer_mode[OFF] == argstr) {
+      _sync = OFF;
+    } else if (timer_mode[NORMAL] == argstr) {
+      _sync = NORMAL;
+    } else if (argstr == "timeout") {
       ++iarg;
       if (iarg < narg) {
-        _timeout = timespec2seconds(arg[iarg]);
-      } else error->all(FLERR,"Illegal timers command");
-    } else if (strcmp(arg[iarg],"every") == 0) {
+        try {
+          _timeout = utils::timespec2seconds(arg[iarg]);
+        } catch (TokenizerException &) {
+          error->all(FLERR, iarg, "Illegal timeout time: {}", argstr);
+        }
+      } else {
+        utils::missing_cmd_args(FLERR, "timer timeout", error);
+      }
+    } else if (argstr == "every") {
       ++iarg;
       if (iarg < narg) {
-        _checkfreq = force->inumeric(FLERR,arg[iarg]);
-        if (_checkfreq <= 0)
-          error->all(FLERR,"Illegal timers command");
-      } else error->all(FLERR,"Illegal timers command");
-    } else error->all(FLERR,"Illegal timers command");
+        _checkfreq = utils::inumeric(FLERR, arg[iarg], false, lmp);
+        if (_checkfreq <= 0) error->all(FLERR, iarg, "Illegal timer every frequency: {}", argstr);
+      } else {
+        utils::missing_cmd_args(FLERR, "timer every", error);
+      }
+    } else {
+      error->all(FLERR, iarg, "Unknown timer keyword {}", argstr);
+    }
     ++iarg;
   }
 
-  timeout_start = MPI_Wtime();
+  timeout_start = platform::walltime();
   if (comm->me == 0) {
 
     // format timeout setting
-    char timebuf[32];
-    if (_timeout < 0) strcpy(timebuf,"off");
-    else {
-      time_t tv = _timeout;
-      struct tm *tm = gmtime(&tv);
-      strftime(timebuf,32,"%H:%M:%S",tm);
+    std::string timeout = "off";
+    if (_timeout >= 0.0) {
+      // round to seconds and break down to hours, minutes, and seconds
+      auto tmptime = lround(_timeout);
+      auto hours = tmptime / 3600L;
+      auto minutes = (tmptime % 3600L) / 60L;
+      auto seconds = tmptime % 60L;
+      timeout = fmt::format("{:02d}:{:02d}:{:02d}", hours, minutes, seconds);
     }
 
-    if (screen)
-      fprintf(screen,timer_fmt,timer_style[_level],timer_mode[_sync],timebuf);
-    if (logfile)
-      fprintf(logfile,timer_fmt,timer_style[_level],timer_mode[_sync],timebuf);
+    utils::logmesg(lmp, "New timer settings: style={}  mode={}  timeout={}\n", timer_style[_level],
+                   timer_mode[_sync], timeout);
   }
 }

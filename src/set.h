@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,226 +12,194 @@
 ------------------------------------------------------------------------- */
 
 #ifdef COMMAND_CLASS
-
-CommandStyle(set,Set)
-
+// clang-format off
+CommandStyle(set,Set);
+// clang-format on
 #else
 
 #ifndef LMP_SET_H
 #define LMP_SET_H
 
-#include "pointers.h"
+#include "command.h"
 
 namespace LAMMPS_NS {
 
-class Set : protected Pointers {
+class Set : public Command {
  public:
-  Set(class LAMMPS *lmp) : Pointers(lmp) {};
-  void command(int, char **);
+  Set(class LAMMPS *lmp);
+  ~Set() override;
+
+  void command(int, char **) override;
+
+  void process_args(int, int, char **);
+  void selection(int);
+  void invoke_actions();
+
+  enum { SETCOMMAND, FIXSET };
 
  private:
+  int caller;    // SETCOMMAND or FIXSET
+
+  // params for atom selection
+
+  int style;
+  int argoff;
   char *id;
-  int *select;
-  int style,ivalue,newtype,count,index_custom;
-  int ximage,yimage,zimage,ximageflag,yimageflag,zimageflag;
-  double dvalue,xvalue,yvalue,zvalue,wvalue,fraction;
-  int cc_index;
+  int nlo, nhi;
+  bigint nlobig, nhibig;
+  int groupbit;
+  class Region *region;
 
-  int varflag,varflag1,varflag2,varflag3,varflag4;
-  int ivar1,ivar2,ivar3,ivar4;
-  double *vec1,*vec2,*vec3,*vec4;
+  // one Action = one keyword/value pair
 
-  int discflag;
+  struct Action {
+    int keyword;
+    int argindex;
+    int count_select, count_action;
+    int varflag;
+    int varflag1, varflag2, varflag3, varflag4;
+    int ivar1, ivar2, ivar3, ivar4;
+    int ivalue1, ivalue2, ivalue3, ivalue4, ivalue5, ivalue6;
+    tagint tvalue1;
+    bigint bvalue1;
+    double dvalue1, dvalue2, dvalue3, dvalue4;
+  };
 
-  void selection(int);
-  void set(int);
-  void setrandom(int);
-  void topology(int);
-  void varparse(char *, int);
+  int naction, maxaction;
+  Action *actions;
+
+  using FnPtrPack = void (Set::*)(Action *);
+  FnPtrPack *invoke_choice;    // list of ptrs to invoke functions
+
+  double *vec1, *vec2, *vec3, *vec4;             // storage for evaluated peratom variables
+  int varflag;                                   // 1 if any action uses a per-atom variable
+  int varflag1, varflag2, varflag3, varflag4;    // 1 if any action uses this variable
+  int maxvariable;                               // size of peratom variable vectors
+
+  int *select;      // flag for selected atoms
+  int maxselect;    // size of select vector
+
+  int count_select;    // count of selected atoms on this proc
+  int count_action;    // count of actions on this proc, only if different than selected
+
+  // private functions
+
+  void varparse(const char *, int, Action *);
+  void setrandom(int, Action *);
+  void topology(int, Action *);
+
+  // customize by adding a process method
+
+  void process_angle(int &, int, char **, Action *);
+  void process_angmom(int &, int, char **, Action *);
+  void process_apip_lambda(int &, int, char **, Action *);
+  void process_block(int &, int, char **, Action *);
+  void process_bond(int &, int, char **, Action *);
+  void process_cc(int &, int, char **, Action *);
+  void process_charge(int &, int, char **, Action *);
+  void process_density(int &, int, char **, Action *);
+  void process_diameter(int &, int, char **, Action *);
+  void process_dihedral(int &, int, char **, Action *);
+  void process_dipole(int &, int, char **, Action *);
+  void process_dipole_random(int &, int, char **, Action *);
+  void process_dpd_theta(int &, int, char **, Action *);
+  void process_edpd_cv(int &, int, char **, Action *);
+  void process_edpd_temp(int &, int, char **, Action *);
+  void process_epsilon(int &, int, char **, Action *);
+  void process_image(int &, int, char **, Action *);
+  void process_improper(int &, int, char **, Action *);
+  void process_length(int &, int, char **, Action *);
+  void process_mass(int &, int, char **, Action *);
+  void process_mol(int &, int, char **, Action *);
+  void process_omega(int &, int, char **, Action *);
+  void process_quat(int &, int, char **, Action *);
+  void process_quat_random(int &, int, char **, Action *);
+  void process_radius_electron(int &, int, char **, Action *);
+  void process_rheo_status(int &, int, char **, Action *);
+  void process_shape(int &, int, char **, Action *);
+  void process_smd_contact_radius(int &, int, char **, Action *);
+  void process_smd_mass_density(int &, int, char **, Action *);
+  void process_sph_cv(int &, int, char **, Action *);
+  void process_sph_e(int &, int, char **, Action *);
+  void process_sph_rho(int &, int, char **, Action *);
+  void process_spin_atom(int &, int, char **, Action *);
+  void process_spin_atom_random(int &, int, char **, Action *);
+  void process_spin_electron(int &, int, char **, Action *);
+  void process_temperature(int &, int, char **, Action *);
+  void process_theta(int &, int, char **, Action *);
+  void process_theta_random(int &, int, char **, Action *);
+  void process_tri(int &, int, char **, Action *);
+  void process_type(int &, int, char **, Action *);
+  void process_type_fraction(int &, int, char **, Action *);
+  void process_type_ratio(int &, int, char **, Action *);
+  void process_type_subset(int &, int, char **, Action *);
+  void process_volume(int &, int, char **, Action *);
+  void process_vx(int &, int, char **, Action *);
+  void process_vy(int &, int, char **, Action *);
+  void process_vz(int &, int, char **, Action *);
+  void process_x(int &, int, char **, Action *);
+  void process_y(int &, int, char **, Action *);
+  void process_z(int &, int, char **, Action *);
+
+  void process_custom(int &, int, char **, Action *);
+
+  // customize by adding an invoke method
+
+  void invoke_angle(Action *);
+  void invoke_angmom(Action *);
+  void invoke_apip_lambda(Action *);
+  void invoke_block(Action *);
+  void invoke_bond(Action *);
+  void invoke_cc(Action *);
+  void invoke_charge(Action *);
+  void invoke_density(Action *);
+  void invoke_diameter(Action *);
+  void invoke_dihedral(Action *);
+  void invoke_dipole(Action *);
+  void invoke_dipole_random(Action *);
+  void invoke_dpd_theta(Action *);
+  void invoke_edpd_cv(Action *);
+  void invoke_edpd_temp(Action *);
+  void invoke_epsilon(Action *);
+  void invoke_image(Action *);
+  void invoke_improper(Action *);
+  void invoke_length(Action *);
+  void invoke_mass(Action *);
+  void invoke_mol(Action *);
+  void invoke_omega(Action *);
+  void invoke_quat(Action *);
+  void invoke_quat_random(Action *);
+  void invoke_radius_electron(Action *);
+  void invoke_rheo_status(Action *);
+  void invoke_shape(Action *);
+  void invoke_smd_contact_radius(Action *);
+  void invoke_smd_mass_density(Action *);
+  void invoke_sph_cv(Action *);
+  void invoke_sph_e(Action *);
+  void invoke_sph_rho(Action *);
+  void invoke_spin_atom(Action *);
+  void invoke_spin_atom_random(Action *);
+  void invoke_spin_electron(Action *);
+  void invoke_temperature(Action *);
+  void invoke_theta(Action *);
+  void invoke_theta_random(Action *);
+  void invoke_tri(Action *);
+  void invoke_type(Action *);
+  void invoke_type_fraction(Action *);
+  void invoke_type_ratio(Action *);
+  void invoke_type_subset(Action *);
+  void invoke_volume(Action *);
+  void invoke_vx(Action *);
+  void invoke_vy(Action *);
+  void invoke_vz(Action *);
+  void invoke_x(Action *);
+  void invoke_y(Action *);
+  void invoke_z(Action *);
+
+  void invoke_custom(Action *);
 };
 
-}
+}    // namespace LAMMPS_NS
 
 #endif
 #endif
-
-/* ERROR/WARNING messages:
-
-E: Set command before simulation box is defined
-
-The set command cannot be used before a read_data, read_restart,
-or create_box command.
-
-E: Set command with no atoms existing
-
-No atoms are yet defined so the set command cannot be used.
-
-E: Illegal ... command
-
-Self-explanatory.  Check the input script syntax and compare to the
-documentation for the command.  You can use -echo screen as a
-command-line option when running LAMMPS to see the offending line.
-
-E: Invalid value in set command
-
-The value specified for the setting is invalid, likely because it is
-too small or too large.
-
-E: Invalid random number seed in set command
-
-Random number seed must be > 0.
-
-E: Cannot set this attribute for this atom style
-
-The attribute being set does not exist for the defined atom style.
-
-E: Invalid dipole length in set command
-
-Self-explanatory.
-
-E: Invalid density in set command
-
-Density must be > 0.0.
-
-E: Density/disc option requires 2d simulation
-
-UNDOCUMENTED
-
-E: Invalid volume in set command
-
-Volume must be > 0.0.
-
-E: Cannot set non-zero image flag for non-periodic dimension
-
-Self-explanatory.
-
-E: Cannot set meso/e for this atom style
-
-Self-explanatory.
-
-E: Cannot set meso/cv for this atom style
-
-Self-explanatory.
-
-E: Cannot set meso/rho for this atom style
-
-Self-explanatory.
-
-E: Cannot set edpd/temp for this atom style
-
-UNDOCUMENTED
-
-E: Cannot set edpd/cv for this atom style
-
-UNDOCUMENTED
-
-E: Cannot set cc for this atom style
-
-UNDOCUMENTED
-
-E: Cannot set smd/mass/density for this atom style
-
-Self-explanatory.
-
-E: Cannot set smd/contact/radius for this atom style
-
-Self-explanatory.
-
-E: Cannot set dpd/theta for this atom style
-
-Self-explanatory.
-
-E: Set command integer vector does not exist
-
-Self-explanatory.
-
-E: Set command floating point vector does not exist
-
-Self-explanatory.
-
-E: Cannot use set atom with no atom IDs defined
-
-Atom IDs are not defined, so they cannot be used to identify an atom.
-
-E: Cannot use set mol with no molecule IDs defined
-
-Self-explanatory.
-
-E: Could not find set group ID
-
-Group ID specified in set command does not exist.
-
-E: Set region ID does not exist
-
-Region ID specified in set command does not exist.
-
-W: Changing a property of atoms in rigid bodies that has no effect unless rigid bodies are rebuild
-
-UNDOCUMENTED
-
-E: Invalid mass in set command
-
-Self-explanatory.
-
-E: Invalid diameter in set command
-
-Self-explanatory.
-
-E: Invalid shape in set command
-
-Self-explanatory.
-
-E: Invalid length in set command
-
-Self-explanatory.
-
-E: Cannot set quaternion for atom that has none
-
-Self-explanatory.
-
-E: Cannot set quaternion with xy components for 2d system
-
-Self-explanatory.
-
-E: Cannot set theta for atom that is not a line
-
-Self-explanatory.
-
-E: Cannot set bond topology types for atom style template
-
-The bond, angle, etc types cannot be changed for this atom style since
-they are static settings in the molecule template files.
-
-E: Bond atom missing in set command
-
-The set command cannot find one or more atoms in a particular bond on
-a particular processor.  The pairwise cutoff is too short or the atoms
-are too far apart to make a valid bond.
-
-E: Angle atom missing in set command
-
-The set command cannot find one or more atoms in a particular angle on
-a particular processor.  The pairwise cutoff is too short or the atoms
-are too far apart to make a valid angle.
-
-E: Dihedral atom missing in set command
-
-The set command cannot find one or more atoms in a particular dihedral
-on a particular processor.  The pairwise cutoff is too short or the
-atoms are too far apart to make a valid dihedral.
-
-E: Improper atom missing in set command
-
-The set command cannot find one or more atoms in a particular improper
-on a particular processor.  The pairwise cutoff is too short or the
-atoms are too far apart to make a valid improper.
-
-E: Variable name for set command does not exist
-
-Self-explanatory.
-
-E: Variable for set command is invalid style
-
-Only atom-style variables can be used.
-
-*/

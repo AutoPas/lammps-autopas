@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -14,11 +14,8 @@
 #ifndef LMP_ERROR_H
 #define LMP_ERROR_H
 
-#include "pointers.h"
-
-#ifdef LAMMPS_EXCEPTIONS
 #include "exceptions.h"
-#endif
+#include "pointers.h"
 
 namespace LAMMPS_NS {
 
@@ -26,31 +23,90 @@ class Error : protected Pointers {
  public:
   Error(class LAMMPS *);
 
-  void universe_all(const char *, int, const char *);
-  void universe_one(const char *, int, const char *);
-  void universe_warn(const char *, int, const char *);
+  [[noreturn]] void universe_all(const std::string &, int, const std::string &);
+  [[noreturn]] void universe_one(const std::string &, int, const std::string &);
+  void universe_warn(const std::string &, int, const std::string &);
 
-  void all(const char *, int, const char *);
-  void one(const char *, int, const char *);
-  void warning(const char *, int, const char *, int = 1);
-  void message(const char *, int, const char *, int = 1);
-  void done(int = 0); // 1 would be fully backwards compatible
+  static constexpr int COMMAND = -1;
+  static constexpr int NOPOINTER = -2;
+  static constexpr int NOLASTLINE = -3;
+  static constexpr int ARGZERO = -99;
 
-#ifdef LAMMPS_EXCEPTIONS
-  char *    get_last_error() const;
-  ErrorType get_last_error_type() const;
-  void   set_last_error(const char * msg, ErrorType type = ERROR_NORMAL);
+  // regular error calls
+
+  [[noreturn]] void all(const std::string &file, int line, const std::string &str)
+  {
+    all(file, line, NOPOINTER, str);
+  }
+
+  template <typename... Args>
+  [[noreturn]] void all(const std::string &file, int line, const std::string &format,
+                        Args &&...args)
+  {
+    _all(file, line, NOPOINTER, format, fmt::make_format_args(args...));
+  }
+
+  [[noreturn]] void one(const std::string &file, int line, const std::string &str)
+  {
+    one(file, line, NOPOINTER, str);
+  }
+
+  template <typename... Args>
+  [[noreturn]] void one(const std::string &file, int line, const std::string &format,
+                        Args &&...args)
+  {
+    _one(file, line, NOPOINTER, format, fmt::make_format_args(args...));
+  }
+
+  // overloaded error calls indicating faulty argument in command line
+  [[noreturn]] void all(const std::string &, int, int, const std::string &);
+  template <typename... Args>
+  [[noreturn]] void all(const std::string &file, int line, int failed, const std::string &format,
+                        Args &&...args)
+  {
+    _all(file, line, failed, format, fmt::make_format_args(args...));
+  }
+
+  [[noreturn]] void one(const std::string &, int, int, const std::string &);
+  template <typename... Args>
+  [[noreturn]] void one(const std::string &file, int line, int failed, const std::string &format,
+                        Args &&...args)
+  {
+    _one(file, line, failed, format, fmt::make_format_args(args...));
+  }
+
+  void warning(const std::string &, int, const std::string &);
+  template <typename... Args>
+  void warning(const std::string &file, int line, const std::string &format, Args &&...args)
+  {
+    _warning(file, line, format, fmt::make_format_args(args...));
+  }
+
+  [[noreturn]] void done(int = 0);    // 1 would be fully backwards compatible
+
+  [[nodiscard]] int get_numwarn() const { return numwarn; }
+  [[nodiscard]] int get_maxwarn() const { return maxwarn; }
+  void set_numwarn(int val) { numwarn = val; }
+  void set_maxwarn(int val) { maxwarn = val; }
+  void set_allwarn(int val) { allwarn = val; }
+  void reset_warn();
+
+  [[nodiscard]] std::string get_last_error() const;
+  [[nodiscard]] ErrorType get_last_error_type() const;
+  void set_last_error(const std::string &msg, ErrorType type = ERROR_NORMAL);
+  int set_show_error(const int flag);
 
  private:
-  char * last_error_message;
+  std::string last_error_message;
   ErrorType last_error_type;
-#endif
+
+  int numwarn, maxwarn, allwarn, showerror;
+  // internal versions that accept explicit fmtlib arguments
+  [[noreturn]] void _all(const std::string &, int, int, fmt::string_view, fmt::format_args args);
+  [[noreturn]] void _one(const std::string &, int, int, fmt::string_view, fmt::format_args args);
+  void _warning(const std::string &, int, fmt::string_view, fmt::format_args args);
 };
 
-}
+}    // namespace LAMMPS_NS
 
 #endif
-
-/* ERROR/WARNING messages:
-
-*/

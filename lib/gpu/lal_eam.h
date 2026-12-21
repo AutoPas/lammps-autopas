@@ -30,21 +30,21 @@ class EAM : public BaseAtomic<numtyp, acctyp> {
   /// Clear any previous data and set up for a new LAMMPS run
   /** \param max_nbors initial number of rows in the neighbor matrix
     * \param cell_size cutoff + skin
-    * \param gpu_split fraction of particles handled by device
     *
     * Returns:
-    * -  0 if successfull
+    * -  0 if successful
     * - -1 if fix gpu not found
     * - -3 if there is an out of memory error
     * - -4 if the GPU library was not compiled for GPU
     * - -5 Double precision is not supported on card **/
   int init(const int ntypes, double host_cutforcesq, int **host_type2rhor,
            int **host_type2z2r, int *host_type2frho, double ***host_rhor_spline,
-           double ***host_z2r_spline, double ***host_frho_spline, double rdr,
-           double rdrho, double rhomax, int nrhor, int nrho, int nz2r,
+           double ***host_z2r_spline, double ***host_frho_spline, double** host_cutsq,
+           double rdr, double rdrho, double rhomax, double rhomin,
+           const int he_flag, int nrhor, int nrho, int nz2r,
            int nfrho, int nr, const int nlocal, const int nall,
            const int max_nbors, const int maxspecial, const double cell_size,
-           const double gpu_split, FILE *_screen);
+           FILE *_screen);
 
   // Copy charges to device asynchronously
   inline void add_fp_data() {
@@ -62,9 +62,6 @@ class EAM : public BaseAtomic<numtyp, acctyp> {
   /** \note This is called at the beginning of the init() routine **/
   void clear();
 
-  /// Returns memory usage on device per atom
-  int bytes_per_atom(const int max_nbors) const;
-
   /// Total host memory used by library for pair style
   double host_memory_usage() const;
 
@@ -72,8 +69,8 @@ class EAM : public BaseAtomic<numtyp, acctyp> {
   void compute(const int f_ago, const int inum_full, const int, const int nall,
                double **host_x, int *host_type, int *ilist, int *numj,
                int **firstneigh, const bool eflag, const bool vflag,
-               const bool eatom, const bool vatom, int &host_start,
-               const double cpu_time, bool &success,
+               const bool eatom, const bool vatom,
+               bool &success,
                void **fp_ptr);
 
   /// Pair loop with device neighboring
@@ -81,16 +78,16 @@ class EAM : public BaseAtomic<numtyp, acctyp> {
                 double **host_x, int *host_type, double *sublo,
                 double *subhi, tagint *tag, int **nspecial,
                 tagint **special, const bool eflag, const bool vflag,
-                const bool eatom, const bool vatom, int &host_start,
-                int **ilist, int **numj, const double cpu_time, bool &success,
-                int &inum, void **fp_ptr);
+                const bool eatom, const bool vatom,
+                int **ilist, int **numj, bool &success,
+                int &inum, void **fp_ptr, double *prd, int *periodicity);
 
-  /// Pair loop with host neighboring
+  /// Compute forces and energies after fp are ready
   void compute2(int *ilist, const bool eflag, const bool vflag,
                 const bool eatom, const bool vatom);
 
   // ------------------------- DEVICE KERNELS -------------------------
-  UCL_Kernel k_energy, k_energy_fast;
+  UCL_Kernel k_energy, k_energy_fast, k_energy_fast_noev, *k_energy_sel;
 
   // --------------------------- TEXTURES -----------------------------
   UCL_Texture fp_tex;
@@ -112,7 +109,10 @@ class EAM : public BaseAtomic<numtyp, acctyp> {
   UCL_D_Vec<numtyp4> frho_spline1, frho_spline2;
   UCL_D_Vec<numtyp4> rhor_spline1, rhor_spline2;
 
-  numtyp _cutforcesq,_rdr,_rdrho, _rhomax;
+  UCL_D_Vec<numtyp> cutsq;
+
+  numtyp _cutforcesq,_rdr,_rdrho, _rhomax, _rhomin;
+  int _he_flag;
 
   int _nfrho,_nrhor,_nrho,_nz2r,_nr;
 
@@ -133,8 +133,8 @@ class EAM : public BaseAtomic<numtyp, acctyp> {
 protected:
   bool _allocated;
   int _nlocal;
-  void loop(const bool _eflag, const bool _vflag);
-  void loop2(const bool _eflag, const bool _vflag);
+  int loop(const int eflag, const int vflag);
+  void loop2(const bool eflag, const bool vflag);
 };
 
 }

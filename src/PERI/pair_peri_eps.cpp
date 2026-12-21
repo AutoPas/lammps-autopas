@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -16,68 +17,37 @@
 ------------------------------------------------------------------------- */
 
 #include "pair_peri_eps.h"
-#include <mpi.h>
+
+#include "atom.h"
+#include "comm.h"
+#include "domain.h"
+#include "error.h"
+#include "fix_peri_neigh.h"
+#include "force.h"
+#include "info.h"
+#include "lattice.h"
+#include "math_const.h"
+#include "math_special.h"
+#include "memory.h"
+#include "neigh_list.h"
+#include "neighbor.h"
+
+#include <cfloat>
 #include <cmath>
 #include <cstring>
-#include "atom.h"
-#include "domain.h"
-#include "lattice.h"
-#include "force.h"
-#include "modify.h"
-#include "fix.h"
-#include "fix_peri_neigh.h"
-#include "comm.h"
-#include "neighbor.h"
-#include "neigh_list.h"
-#include "memory.h"
-#include "error.h"
 
 using namespace LAMMPS_NS;
+using namespace MathConst;
+using MathSpecial::powint;
 
 /* ---------------------------------------------------------------------- */
 
-PairPeriEPS::PairPeriEPS(LAMMPS *lmp) : Pair(lmp)
+PairPeriEPS::PairPeriEPS(LAMMPS *_lmp) : PairPeri(_lmp)
 {
-  for (int i = 0; i < 6; i++) virial[i] = 0.0;
-  no_virial_fdotr_compute = 1;
-  single_enable = 0;
-
-  ifix_peri = -1;
-
-  nmax = -1;
-  s0_new = NULL;
-  theta = NULL;
-
-  bulkmodulus = NULL;
-  shearmodulus = NULL;
-  s00 = alpha = NULL;
-  cut = NULL;
-  m_yieldstress = NULL;
-
   // set comm size needed by this Pair
   // comm_reverse not needed
 
   comm_forward = 1;
-}
-
-/* ---------------------------------------------------------------------- */
-
-PairPeriEPS::~PairPeriEPS()
-{
-  if (ifix_peri >= 0) modify->delete_fix("PERI_NEIGH");
-
-  if (allocated) {
-    memory->destroy(setflag);
-    memory->destroy(cutsq);
-    memory->destroy(bulkmodulus);
-    memory->destroy(shearmodulus);
-    memory->destroy(s00);
-    memory->destroy(alpha);
-    memory->destroy(cut);
-    memory->destroy(m_yieldstress);
-    memory->destroy(theta);
-    memory->destroy(s0_new);
-  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -103,14 +73,14 @@ void PairPeriEPS::compute(int eflag, int vflag)
 
   double *vfrac = atom->vfrac;
   double *s0 = atom->s0;
+  double *smin = atom->smin;
   double **x0 = atom->x0;
-  double **r0 = ((FixPeriNeigh *) modify->fix[ifix_peri])->r0;
-  double **deviatorPlasticextension =
-    ((FixPeriNeigh *) modify->fix[ifix_peri])->deviatorPlasticextension;
-  tagint **partner = ((FixPeriNeigh *) modify->fix[ifix_peri])->partner;
-  int *npartner = ((FixPeriNeigh *) modify->fix[ifix_peri])->npartner;
-  double *wvolume = ((FixPeriNeigh *) modify->fix[ifix_peri])->wvolume;
-  double *lambdaValue = ((FixPeriNeigh *) modify->fix[ifix_peri])->lambdaValue;
+  double **r0 = fix_peri_neigh->r0;
+  double **deviatorPlasticextension = fix_peri_neigh->deviatorPlasticextension;
+  tagint **partner = fix_peri_neigh->partner;
+  int *npartner = fix_peri_neigh->npartner;
+  double *wvolume = fix_peri_neigh->wvolume;
+  double *lambdaValue = fix_peri_neigh->lambdaValue;
 
   // lc = lattice constant
   // init_style guarantees it's the same in x, y, and z
@@ -156,7 +126,7 @@ void PairPeriEPS::compute(int eflag, int vflag)
       delx0 = xtmp0 - x0[j][0];
       dely0 = ytmp0 - x0[j][1];
       delz0 = ztmp0 - x0[j][2];
-      if (periodic) domain->minimum_image(delx0,dely0,delz0);
+      if (periodic) domain->minimum_image(FLERR, delx0,dely0,delz0);
       rsq0 = delx0*delx0 + dely0*dely0 + delz0*delz0;
       jtype = type[j];
 
@@ -178,7 +148,7 @@ void PairPeriEPS::compute(int eflag, int vflag)
         // of the bond-based theory used in PMB model
 
         double kshort = (15.0 * 18.0 * bulkmodulus[itype][itype]) /
-          (3.141592653589793 * cutsq[itype][jtype] * cutsq[itype][jtype]);
+          (MY_PI * cutsq[itype][jtype] * cutsq[itype][jtype]);
         rk = (kshort * vfrac[j]) * (dr / cut[itype][jtype]);
 
         if (r > 0.0) fpair = -(rk/r);
@@ -202,22 +172,22 @@ void PairPeriEPS::compute(int eflag, int vflag)
 
   // grow bond forces array if necessary
 
-  int  maxpartner = 0;
+  maxpartner = 0;
   for (i = 0; i < nlocal; i++) maxpartner = MAX(maxpartner,npartner[i]);
 
-
-  if (nlocal > nmax) {
+  if (atom->nmax > nmax) {
     memory->destroy(s0_new);
+    memory->destroy(smin_new);
     memory->destroy(theta);
     nmax = atom->nmax;
     memory->create(s0_new,nmax,"pair:s0_new");
+    memory->create(smin_new,nmax,"pair:smin_new");
     memory->create(theta,nmax,"pair:theta");
-
   }
 
   // ******** temp array to store Plastic extension *********** ///
   // create on heap to reduce stack use and to allow for faster zeroing
-  double **deviatorPlasticExtTemp = NULL;
+  double **deviatorPlasticExtTemp = nullptr;
   if (nlocal*maxpartner > 0) {
     memory->create(deviatorPlasticExtTemp,nlocal,maxpartner,"pair:plastext");
     memset(&(deviatorPlasticExtTemp[0][0]),0,sizeof(double)*nlocal*maxpartner);
@@ -225,15 +195,15 @@ void PairPeriEPS::compute(int eflag, int vflag)
   // ******** temp array to store Plastic extension *********** ///
 
   // compute the dilatation on each particle
-  compute_dilatation();
+  compute_dilatation(0,nlocal);
 
   // communicate dilatation (theta) of each particle
-  comm->forward_comm_pair(this);
+  comm->forward_comm(this);
 
   // communicate weighted volume (wvolume) upon every reneighbor
 
   if (neighbor->ago == 0)
-    comm->forward_comm_fix(modify->fix[ifix_peri]);
+    comm->forward_comm(fix_peri_neigh);
 
   // volume-dependent part of the energy
 
@@ -264,23 +234,20 @@ void PairPeriEPS::compute(int eflag, int vflag)
     ztmp0 = x0[i][2];
     itype = type[i];
     jnum = npartner[i];
+    smin_new[i] = DBL_MAX;
     first = true;
 
-
-    double yieldStress = m_yieldstress[itype][itype];
-    double horizon = cut[itype][itype];
-    double tdnorm = compute_DeviatoricForceStateNorm(i);
-    double pointwiseYieldvalue = 25.0 * yieldStress *
-                            yieldStress / 8 / M_PI / pow(horizon,5);
-
-
-    double fsurf = (tdnorm * tdnorm)/2 - pointwiseYieldvalue;
+    const double yieldStress = m_yieldstress[itype][itype];
+    const double horizon = cut[itype][itype];
+    const double tdnorm = compute_DeviatoricForceStateNorm(i);
+    const double pointwiseYieldvalue = 25.0/8.0/MY_PI/powint(horizon,5)*yieldStress*yieldStress;
+    const double fsurf = (tdnorm * tdnorm)/2.0 - pointwiseYieldvalue;
     bool elastic = true;
 
-    if (fsurf > 0) {
+    if (fsurf > 0.0) {
       elastic = false;
       deltalambda = ((tdnorm /sqrt(2.0 * pointwiseYieldvalue)) - 1.0) * wvolume[i]
-              / (15 * shearmodulus[itype][itype]);
+              / (15.0 * shearmodulus[itype][itype]);
       double templambda = lambdaValue[i];
       lambdaValue[i] = templambda + deltalambda;
     }
@@ -300,12 +267,12 @@ void PairPeriEPS::compute(int eflag, int vflag)
       delx = xtmp - x[j][0];
       dely = ytmp - x[j][1];
       delz = ztmp - x[j][2];
-      if (periodic) domain->minimum_image(delx,dely,delz);
+      if (periodic) domain->minimum_image(FLERR, delx,dely,delz);
       rsq = delx*delx + dely*dely + delz*delz;
       delx0 = xtmp0 - x0[j][0];
       dely0 = ytmp0 - x0[j][1];
       delz0 = ztmp0 - x0[j][2];
-      if (periodic) domain->minimum_image(delx0,dely0,delz0);
+      if (periodic) domain->minimum_image(FLERR, delx0,dely0,delz0);
       jtype = type[j];
       delta = cut[itype][jtype];
       r = sqrt(rsq);
@@ -313,57 +280,63 @@ void PairPeriEPS::compute(int eflag, int vflag)
 
       // avoid roundoff errors
 
-      if (fabs(dr) < 2.2204e-016) {
-          dr = 0.0;
-      }
+      if (fabs(dr) < NEAR_ZERO) dr = 0.0;
 
       // scale vfrac[j] if particle j near the horizon
 
       if ((fabs(r0[i][jj] - delta)) <= half_lc)
-        vfrac_scale = (-1.0/(2*half_lc))*(r0[i][jj]) +
-          (1.0 + ((delta - half_lc)/(2*half_lc) ) );
+        vfrac_scale = (-1.0/(2*half_lc))*(r0[i][jj]) + (1.0 + ((delta - half_lc)/(2*half_lc)));
       else vfrac_scale = 1.0;
 
       omega_plus  = influence_function(-1.0*delx0,-1.0*dely0,-1.0*delz0);
       omega_minus = influence_function(delx0,dely0,delz0);
 
-      //Elastic Part
-      rk = ((3.0 * bulkmodulus[itype][itype]) * ( (omega_plus * theta[i] / wvolume[i]) +
-         ( omega_minus * theta[j] / wvolume[j] ) ) ) * r0[i][jj];
+      // Elastic Part
+      rk = ((3.0 * bulkmodulus[itype][itype]) * ((omega_plus * theta[i] / wvolume[i]) +
+         (omega_minus * theta[j] / wvolume[j]))) * r0[i][jj];
 
       if (r > 0.0) fbond = -((rk/r) * vfrac[j] * vfrac_scale);
       else fbond = 0.0;
 
-      //Plastic part
+      // Plastic part
 
       double deviatoric_extension = dr - (theta[i]* r0[i][jj] / 3.0);
       edpNp1 = deviatorPlasticextension[i][jj];
 
       double tdtrialValue = ( 15 * shearmodulus[itype][itype]) *
-        ( (omega_plus / wvolume[i]) + (omega_minus / wvolume[j]) ) *
+        ((omega_plus / wvolume[i]) + (omega_minus / wvolume[j])) *
            (deviatoric_extension - edpNp1);
 
       if (elastic) {
         rkNew = tdtrialValue;
       } else {
+        // Plastic step. The deviatoric force state used for the force is the
+        // trial state projected back onto the yield surface (the closest-point
+        // or "radial" return), rkNew = (sqrt(2*psi0)/||t_d||) * t_d_trial, as in:
+        //    Mitchell 2011 (SAND2011-3166) Eq. 45.
+        // but need to multiply by 0.5 * r0 to account for definition of influence
+        // function omega (here has units of 1/length but report assumes dimensionless).
         rkNew = (sqrt(2.0*pointwiseYieldvalue) * tdtrialValue) / tdnorm;
-        deviatorPlasticExtTemp[i][jj] = edpNp1 + rkNew * deltalambda;
-      }
+        deviatorPlasticExtTemp[i][jj] = edpNp1 + rkNew * deltalambda * (0.5 * r0[i][jj]);
 
+        // NOTE: a better solution might be to use radial return to ensure the
+        //  solution does not leave the yield surface, such as
+        //
+        //     edpNp1 + (deviatoric_extension - edpNp1) * (1.0 - sqrt(2*psi0)/||t_d||);
+        //
+        // See the discussion in pull request #5046 and issue #5064
+      }
 
       if (r > 0.0) fbondElastoPlastic = -((rkNew/r) * vfrac[j] * vfrac_scale);
       else fbondElastoPlastic = 0.0;
-
 
       // total Force state: elastic +  plastic
       fbondFinal=fbond+fbondElastoPlastic;
       fbond=fbondFinal;
 
-
       f[i][0] += delx*fbond;
       f[i][1] += dely*fbond;
       f[i][2] += delz*fbond;
-
 
       // since I-J is double counted, set newton off & use 1/2 factor and I,I
 
@@ -374,66 +347,40 @@ void PairPeriEPS::compute(int eflag, int vflag)
                            0.5*fbond*vfrac[i],delx,dely,delz);
 
       // find stretch in bond I-J and break if necessary
-      // use s0 from previous timestep
-
+      // use the minimum stretch (smin) from the previous timestep to form the
+      // per-bond critical stretch s0 = s00 - alpha*smin (Parks 2008, eq. 9).
+      // Evaluating s00/alpha per bond (instead of collapsing s0 into one
+      // per-particle scalar) is required when these coeffs depend on the type
+      // pair; min(s0_i,s0_j) = s00 - alpha*max(smin_i,smin_j).
 
       stretch = dr / r0[i][jj];
-      if (stretch > MIN(s0[i],s0[j])) partner[i][jj] = 0;
+      if (stretch > s00[itype][jtype] - alpha[itype][jtype]*MAX(smin[i],smin[j]))
+        partner[i][jj] = 0;
 
-      // update s0 for next timestep
+      // update minimum stretch smin (for breaking) and s0 (for diagnostic
+      // output) for the next timestep
 
+      smin_new[i] = MIN(smin_new[i],stretch);
       if (first)
          s0_new[i] = s00[itype][jtype] - (alpha[itype][jtype] * stretch);
       else
-         s0_new[i] = MAX(s0_new[i],s00[itype][jtype] -
-                         (alpha[itype][jtype] * stretch));
-
+         s0_new[i] = MAX(s0_new[i],s00[itype][jtype] - (alpha[itype][jtype] * stretch));
       first = false;
     }
   }
 
-  // store new s0
+  // store new s0 (diagnostic) and smin (used for bond breaking)
+  // an atom with no surviving bonds keeps the no-breaking sentinel (-DBL_MAX)
 
   memcpy(s0,s0_new,sizeof(double)*nlocal);
+  for (i = 0; i < nlocal; i++)
+    smin[i] = (smin_new[i] == DBL_MAX) ? -DBL_MAX : smin_new[i];
 
   if (nlocal*maxpartner > 0) {
-    memcpy(&(deviatorPlasticextension[0][0]),
-           &(deviatorPlasticExtTemp[0][0]),
+    memcpy(&(deviatorPlasticextension[0][0]),&(deviatorPlasticExtTemp[0][0]),
            sizeof(double)*nlocal*maxpartner);
     memory->destroy(deviatorPlasticExtTemp);
   }
-}
-
-/* ----------------------------------------------------------------------
-   allocate all arrays
-------------------------------------------------------------------------- */
-
-void PairPeriEPS::allocate()
-{
-  allocated = 1;
-  int n = atom->ntypes;
-
-  memory->create(setflag,n+1,n+1,"pair:setflag");
-  for (int i = 1; i <= n; i++)
-    for (int j = i; j <= n; j++)
-      setflag[i][j] = 0;
-
-  memory->create(cutsq,n+1,n+1,"pair:cutsq");
-  memory->create(bulkmodulus,n+1,n+1,"pair:bulkmodulus");
-  memory->create(shearmodulus,n+1,n+1,"pair:shearmodulus");
-  memory->create(s00,n+1,n+1,"pair:s00");
-  memory->create(alpha,n+1,n+1,"pair:alpha");
-  memory->create(cut,n+1,n+1,"pair:cut");
-  memory->create(m_yieldstress,n+1,n+1,"pair:m_yieldstress");
-}
-
-/* ----------------------------------------------------------------------
-   global settings
-------------------------------------------------------------------------- */
-
-void PairPeriEPS::settings(int narg, char **/*arg*/)
-{
-  if (narg) error->all(FLERR,"Illegal pair_style command");
 }
 
 /* ----------------------------------------------------------------------
@@ -442,19 +389,19 @@ void PairPeriEPS::settings(int narg, char **/*arg*/)
 
 void PairPeriEPS::coeff(int narg, char **arg)
 {
-  if (narg != 8) error->all(FLERR,"Incorrect args for pair coefficients");
+  if (narg != 8) error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
   if (!allocated) allocate();
 
   int ilo,ihi,jlo,jhi;
-  force->bounds(FLERR,arg[0],atom->ntypes,ilo,ihi);
-  force->bounds(FLERR,arg[1],atom->ntypes,jlo,jhi);
+  utils::bounds(FLERR,arg[0],1,atom->ntypes,ilo,ihi,error);
+  utils::bounds(FLERR,arg[1],1,atom->ntypes,jlo,jhi,error);
 
-  double bulkmodulus_one = force->numeric(FLERR,arg[2]);
-  double shearmodulus_one = force->numeric(FLERR,arg[3]);
-  double cut_one = force->numeric(FLERR,arg[4]);
-  double s00_one = force->numeric(FLERR,arg[5]);
-  double alpha_one = force->numeric(FLERR,arg[6]);
-  double myieldstress_one = force->numeric(FLERR,arg[7]);
+  double bulkmodulus_one = utils::numeric(FLERR,arg[2],false,lmp);
+  double shearmodulus_one = utils::numeric(FLERR,arg[3],false,lmp);
+  double cut_one = utils::numeric(FLERR,arg[4],false,lmp);
+  double s00_one = utils::numeric(FLERR,arg[5],false,lmp);
+  double alpha_one = utils::numeric(FLERR,arg[6],false,lmp);
+  double myieldstress_one = utils::numeric(FLERR,arg[7],false,lmp);
 
   int count = 0;
   for (int i = ilo; i <= ihi; i++) {
@@ -470,7 +417,7 @@ void PairPeriEPS::coeff(int narg, char **arg)
     }
   }
 
-  if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients");
+  if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
 }
 
 /* ----------------------------------------------------------------------
@@ -479,7 +426,9 @@ void PairPeriEPS::coeff(int narg, char **arg)
 
 double PairPeriEPS::init_one(int i, int j)
 {
-  if (setflag[i][j] == 0) error->all(FLERR,"All pair coeffs are not set");
+  if (setflag[i][j] == 0)
+    error->all(FLERR, Error::NOLASTLINE,
+               "All pair coeffs are not set. Status\n" + Info::get_pair_coeff_status(lmp));
 
   bulkmodulus[j][i] = bulkmodulus[i][j];
   shearmodulus[j][i] = shearmodulus[i][j];
@@ -488,47 +437,6 @@ double PairPeriEPS::init_one(int i, int j)
   cut[j][i] = cut[i][j];
   m_yieldstress[j][i] = m_yieldstress[i][j];
   return cut[i][j];
-}
-
-/* ----------------------------------------------------------------------
-   init specific to this pair style
-------------------------------------------------------------------------- */
-
-void PairPeriEPS::init_style()
-{
-  // error checks
-
-  if (!atom->peri_flag)
-    error->all(FLERR,"Pair style peri requires atom style peri");
-  if (atom->map_style == 0)
-    error->all(FLERR,"Pair peri requires an atom map, see atom_modify");
-
-  if (domain->lattice == NULL)
-    error->all(FLERR,"Pair peri requires a lattice be defined");
-  if (domain->lattice->xlattice != domain->lattice->ylattice ||
-      domain->lattice->xlattice != domain->lattice->zlattice ||
-      domain->lattice->ylattice != domain->lattice->zlattice)
-    error->all(FLERR,"Pair peri lattice is not identical in x, y, and z");
-
-  // if first init, create Fix needed for storing fixed neighbors
-
-  if (ifix_peri == -1) {
-    char **fixarg = new char*[3];
-    fixarg[0] = (char *) "PERI_NEIGH";
-    fixarg[1] = (char *) "all";
-    fixarg[2] = (char *) "PERI_NEIGH";
-    modify->add_fix(3,fixarg);
-    delete [] fixarg;
-  }
-
-  // find associated PERI_NEIGH fix that must exist
-  // could have changed locations in fix list since created
-
-  for (int i = 0; i < modify->nfix; i++)
-    if (strcmp(modify->fix[i]->style,"PERI_NEIGH") == 0) ifix_peri = i;
-  if (ifix_peri == -1) error->all(FLERR,"Fix peri neigh does not exist");
-
-  neighbor->request(this,instance_me);
 }
 
 /* ----------------------------------------------------------------------
@@ -564,16 +472,16 @@ void PairPeriEPS::read_restart(FILE *fp)
   int me = comm->me;
   for (i = 1; i <= atom->ntypes; i++)
     for (j = i; j <= atom->ntypes; j++) {
-      if (me == 0) fread(&setflag[i][j],sizeof(int),1,fp);
+      if (me == 0) utils::sfread(FLERR,&setflag[i][j],sizeof(int),1,fp,nullptr,error);
       MPI_Bcast(&setflag[i][j],1,MPI_INT,0,world);
       if (setflag[i][j]) {
         if (me == 0) {
-          fread(&bulkmodulus[i][j],sizeof(double),1,fp);
-          fread(&shearmodulus[i][j],sizeof(double),1,fp);
-          fread(&s00[i][j],sizeof(double),1,fp);
-          fread(&alpha[i][j],sizeof(double),1,fp);
-          fread(&cut[i][j],sizeof(double),1,fp);
-          fread(&m_yieldstress[i][j],sizeof(double),1,fp);
+          utils::sfread(FLERR,&bulkmodulus[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&shearmodulus[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&s00[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&alpha[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&cut[i][j],sizeof(double),1,fp,nullptr,error);
+          utils::sfread(FLERR,&m_yieldstress[i][j],sizeof(double),1,fp,nullptr,error);
         }
         MPI_Bcast(&bulkmodulus[i][j],1,MPI_DOUBLE,0,world);
         MPI_Bcast(&shearmodulus[i][j],1,MPI_DOUBLE,0,world);
@@ -583,120 +491,6 @@ void PairPeriEPS::read_restart(FILE *fp)
         MPI_Bcast(&m_yieldstress[i][j],1,MPI_DOUBLE,0,world);
       }
     }
-}
-
-/* ----------------------------------------------------------------------
-   memory usage of local atom-based arrays
-------------------------------------------------------------------------- */
-
-double PairPeriEPS::memory_usage()
-{
-  double bytes = 2 * nmax * sizeof(double);
-  return bytes;
-}
-
-/* ----------------------------------------------------------------------
-   influence function definition
-------------------------------------------------------------------------- */
-
-double PairPeriEPS::influence_function(double xi_x, double xi_y, double xi_z)
-{
-  double r = sqrt(xi_x*xi_x + xi_y*xi_y + xi_z*xi_z);
-  double omega;
-
-  if (fabs(r) < 2.2204e-016)
-    error->one(FLERR,"Divide by 0 in influence function");
-  omega = 1.0/r;
-  return omega;
-}
-
-/* ---------------------------------------------------------------------- */
-
-void PairPeriEPS::compute_dilatation()
-{
-  int i,j,jj,jnum,itype,jtype;
-  double xtmp,ytmp,ztmp,delx,dely,delz;
-  double xtmp0,ytmp0,ztmp0,delx0,dely0,delz0;
-  double rsq,r,dr;
-  double delta;
-
-  double **x = atom->x;
-  int *type = atom->type;
-  double **x0 = atom->x0;
-  int nlocal = atom->nlocal;
-  double *vfrac = atom->vfrac;
-  double vfrac_scale = 1.0;
-
-  double lc = domain->lattice->xlattice;
-  double half_lc = 0.5*lc;
-
-  double **r0   = ((FixPeriNeigh *) modify->fix[ifix_peri])->r0;
-  tagint **partner = ((FixPeriNeigh *) modify->fix[ifix_peri])->partner;
-  int *npartner = ((FixPeriNeigh *) modify->fix[ifix_peri])->npartner;
-  double *wvolume = ((FixPeriNeigh *) modify->fix[ifix_peri])->wvolume;
-
-  int periodic = domain->xperiodic || domain->yperiodic || domain->zperiodic;
-
-  // compute the dilatation theta
-
-  for (i = 0; i < nlocal; i++) {
-    xtmp = x[i][0];
-    ytmp = x[i][1];
-    ztmp = x[i][2];
-    xtmp0 = x0[i][0];
-    ytmp0 = x0[i][1];
-    ztmp0 = x0[i][2];
-    jnum = npartner[i];
-    theta[i] = 0.0;
-    itype = type[i];
-
-    for (jj = 0; jj < jnum; jj++) {
-
-      // if bond already broken, skip this partner
-      if (partner[i][jj] == 0) continue;
-
-      // look up local index of this partner particle
-      j = atom->map(partner[i][jj]);
-
-      // skip if particle is "lost"
-      if (j < 0) continue;
-
-      // compute force density and add to PD equation of motion
-      delx = xtmp - x[j][0];
-      dely = ytmp - x[j][1];
-      delz = ztmp - x[j][2];
-      if (periodic) domain->minimum_image(delx,dely,delz);
-      rsq = delx*delx + dely*dely + delz*delz;
-      delx0 = xtmp0 - x0[j][0];
-      dely0 = ytmp0 - x0[j][1];
-      delz0 = ztmp0 - x0[j][2];
-      if (periodic) domain->minimum_image(delx0,dely0,delz0);
-
-      r = sqrt(rsq);
-      dr = r - r0[i][jj];
-      if (fabs(dr) < 2.2204e-016) dr = 0.0;
-
-      jtype = type[j];
-      delta = cut[itype][jtype];
-
-      // scale vfrac[j] if particle j near the horizon
-
-      if ((fabs(r0[i][jj] - delta)) <= half_lc)
-        vfrac_scale = (-1.0/(2*half_lc))*(r0[i][jj]) +
-          (1.0 + ((delta - half_lc)/(2*half_lc) ) );
-      else vfrac_scale = 1.0;
-
-      theta[i] += influence_function(delx0, dely0, delz0) * r0[i][jj] * dr *
-        vfrac[j] * vfrac_scale;
-
-    }
-
-    // if wvolume[i] is zero, then particle i has no bonds
-    // therefore, the dilatation is set to
-
-    if (wvolume[i] != 0.0) theta[i] = (3.0/wvolume[i]) * theta[i];
-    else theta[i] = 0;
-  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -718,12 +512,11 @@ double PairPeriEPS::compute_DeviatoricForceStateNorm(int i)
   double lc = domain->lattice->xlattice;
   double half_lc = 0.5*lc;
 
-  double **r0   = ((FixPeriNeigh *) modify->fix[ifix_peri])->r0;
-  tagint **partner = ((FixPeriNeigh *) modify->fix[ifix_peri])->partner;
-  int *npartner = ((FixPeriNeigh *) modify->fix[ifix_peri])->npartner;
-  double *wvolume = ((FixPeriNeigh *) modify->fix[ifix_peri])->wvolume;
-  double **deviatorPlasticextension =
-    ((FixPeriNeigh *) modify->fix[ifix_peri])->deviatorPlasticextension;
+  double **r0 = fix_peri_neigh->r0;
+  tagint **partner = fix_peri_neigh->partner;
+  int *npartner = fix_peri_neigh->npartner;
+  double *wvolume = fix_peri_neigh->wvolume;
+  double **deviatorPlasticextension = fix_peri_neigh->deviatorPlasticextension;
 
   int periodic = domain->xperiodic || domain->yperiodic || domain->zperiodic;
 
@@ -749,15 +542,15 @@ double PairPeriEPS::compute_DeviatoricForceStateNorm(int i)
       delx = xtmp - x[j][0];
       dely = ytmp - x[j][1];
       delz = ztmp - x[j][2];
-      if (periodic) domain->minimum_image(delx,dely,delz);
+      if (periodic) domain->minimum_image(FLERR, delx,dely,delz);
       rsq = delx*delx + dely*dely + delz*delz;
       delx0 = xtmp0 - x0[j][0];
       dely0 = ytmp0 - x0[j][1];
       delz0 = ztmp0 - x0[j][2];
-      if (periodic) domain->minimum_image(delx0,dely0,delz0);
+      if (periodic) domain->minimum_image(FLERR, delx0,dely0,delz0);
       r = sqrt(rsq);
       dr = r - r0[i][jj];
-      if (fabs(dr) < 2.2204e-016) dr = 0.0;
+      if (fabs(dr) < NEAR_ZERO) dr = 0.0;
 
       // scale vfrac[j] if particle j near the horizon
       double vfrac_scale;
@@ -781,42 +574,22 @@ double PairPeriEPS::compute_DeviatoricForceStateNorm(int i)
       double omega_plus  = influence_function(-1.0*delx0,-1.0*dely0,-1.0*delz0);
       double omega_minus = influence_function(delx0,dely0,delz0);
 
+      // the yield-norm trial force state must match the deviatoric force state
+      // prior to 6/26, (omega*theta/wvolume) form carried a spurious extra theta
       tdtrial = ( 15 * shearmodulus[itype][itype]) *
-           ((omega_plus * theta[i] / wvolume[i]) +
-             ( omega_minus * theta[j] / wvolume[j] ) ) * (ed - edPNP1);
+           ((omega_plus / wvolume[i]) +
+             ( omega_minus / wvolume[j] ) ) * (ed - edPNP1);
 
       norm += tdtrial * tdtrial * vfrac[j] * vfrac_scale;
     }
   return sqrt(norm);
 }
 
-
-/* ----------------------------------------------------------------------
-   communication routines
----------------------------------------------------------------------- */
-
-int PairPeriEPS::pack_forward_comm(int n, int *list, double *buf,
-                                   int /*pbc_flag*/, int * /*pbc*/)
-{
-  int i,j,m;
-
-  m = 0;
-  for (i = 0; i < n; i++) {
-    j = list[i];
-    buf[m++] = theta[j];
-  }
-  return m;
-}
-
 /* ---------------------------------------------------------------------- */
 
-void PairPeriEPS::unpack_forward_comm(int n, int first, double *buf)
+double PairPeriEPS::memory_usage()
 {
-  int i,m,last;
-
-  m = 0;
-  last = first + n;
-  for (i = first; i < last; i++) {
-    theta[i] = buf[m++];
-  }
+  double bytes = PairPeri::memory_usage();
+  bytes += (double) sizeof(double) * maxpartner * atom->nlocal;
+  return bytes;
 }

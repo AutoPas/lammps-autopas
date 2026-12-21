@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -19,29 +20,30 @@
 #include <cmath>
 #include "atom.h"
 #include "force.h"
+#include "math_const.h"
 #include "neigh_list.h"
 
 using namespace LAMMPS_NS;
+using namespace MathConst;
 
-#define EWALD_F   1.12837917
-#define EWALD_P   9.95473818e-1
-#define B0       -0.1335096380159268
-#define B1       -2.57839507e-1
-#define B2       -1.37203639e-1
-#define B3       -8.88822059e-3
-#define B4       -5.80844129e-3
-#define B5        1.14652755e-1
+static constexpr double EWALD_F =  1.12837917;
+static constexpr double EWALD_P =  9.95473818e-1;
+static constexpr double B0      = -0.1335096380159268;
+static constexpr double B1      = -2.57839507e-1;
+static constexpr double B2      = -1.37203639e-1;
+static constexpr double B3      = -8.88822059e-3;
+static constexpr double B4      = -5.80844129e-3;
+static constexpr double B5      =  1.14652755e-1;
 
-#define EPSILON 1.0e-20
-#define EPS_EWALD 1.0e-6
-#define EPS_EWALD_SQR 1.0e-12
+static constexpr double EPSILON = 1.0e-20;
 
 /* ---------------------------------------------------------------------- */
 
 PairCoulLongCS::PairCoulLongCS(LAMMPS *lmp) : PairCoulLong(lmp)
 {
   ewaldflag = pppmflag = 1;
-  ftable = NULL;
+  single_enable = 0; // TODO: single function does not match compute
+  ftable = nullptr;
   qdist = 0.0;
 }
 
@@ -104,19 +106,13 @@ void PairCoulLongCS::compute(int eflag, int vflag)
           r = sqrt(rsq);
           prefactor = qqrd2e * scale[itype][jtype] * qtmp*q[j];
           if (factor_coul < 1.0) {
-            // When bonded parts are being calculated a minimal distance (EPS_EWALD)
-            // has to be added to the prefactor and erfc in order to make the
-            // used approximation functions for the Ewald correction valid
-            grij = g_ewald * (r+EPS_EWALD);
+            // for excluded pairs the correction nearly cancels the Ewald term: use erf()
+            // erfc holds erfc - (1 - factor_coul)
+            grij = g_ewald * r;
             expm2 = exp(-grij*grij);
-            t = 1.0 / (1.0 + EWALD_P*grij);
-            u = 1.0 - t;
-            erfc = t * (1.+u*(B0+u*(B1+u*(B2+u*(B3+u*(B4+u*B5)))))) * expm2;
-            prefactor /= (r+EPS_EWALD);
-            forcecoul = prefactor * (erfc + EWALD_F*grij*expm2 - (1.0-factor_coul));
-            // Additionally r2inv needs to be accordingly modified since the later
-            // scaling of the overall force shall be consistent
-            r2inv = 1.0/(rsq + EPS_EWALD_SQR);
+            erfc = factor_coul - erf(grij);
+            prefactor /= r;
+            forcecoul = prefactor * (erfc + MY_ISPI4*grij*expm2);
           } else {
             grij = g_ewald * r;
             expm2 = exp(-grij*grij);
@@ -131,7 +127,7 @@ void PairCoulLongCS::compute(int eflag, int vflag)
           rsq_lookup.f = rsq;
           itable = rsq_lookup.i & ncoulmask;
           itable >>= ncoulshiftbits;
-          fraction = (rsq_lookup.f - rtable[itable]) * drtable[itable];
+          fraction = ((double) rsq_lookup.f - rtable[itable]) * drtable[itable];
           table = ftable[itable] + fraction*dftable[itable];
           forcecoul = scale[itype][jtype] * qtmp*q[j] * table;
           if (factor_coul < 1.0) {
@@ -158,8 +154,8 @@ void PairCoulLongCS::compute(int eflag, int vflag)
           else {
             table = etable[itable] + fraction*detable[itable];
             ecoul = scale[itype][jtype] * qtmp*q[j] * table;
+            if (factor_coul < 1.0) ecoul -= (1.0-factor_coul)*prefactor;
           }
-          if (factor_coul < 1.0) ecoul -= (1.0-factor_coul)*prefactor;
         }
 
         if (evflag) ev_tally(i,j,nlocal,newton_pair,

@@ -29,6 +29,7 @@
 #include "neighbor.h"
 #include "memory.h"
 #include "modify.h"
+#include "output.h"
 
 namespace LAMMPS_NS {
 

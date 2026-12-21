@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -17,9 +18,7 @@
 ------------------------------------------------------------------------- */
 
 #include "pair_lj_long_tip4p_long.h"
-#include <mpi.h>
-#include <cmath>
-#include <cstring>
+
 #include "angle.h"
 #include "atom.h"
 #include "bond.h"
@@ -30,16 +29,13 @@
 #include "neigh_list.h"
 #include "memory.h"
 #include "error.h"
+#include "ewald_const.h"
+
+#include <cmath>
+#include <cstring>
 
 using namespace LAMMPS_NS;
-
-#define EWALD_F   1.12837917
-#define EWALD_P   0.3275911
-#define A1        0.254829592
-#define A2       -0.284496736
-#define A3        1.421413741
-#define A4       -1.453152027
-#define A5        1.061405429
+using namespace EwaldConst;
 
 /* ---------------------------------------------------------------------- */
 
@@ -51,8 +47,8 @@ PairLJLongTIP4PLong::PairLJLongTIP4PLong(LAMMPS *lmp) :
   respa_enable = 1;
 
   nmax = 0;
-  hneigh = NULL;
-  newsite = NULL;
+  hneigh = nullptr;
+  newsite = nullptr;
 
   // TIP4P cannot compute virial as F dot r
   // due to find_M() finding bonded H atoms which are not near O atom
@@ -76,7 +72,7 @@ void PairLJLongTIP4PLong::compute(int eflag, int vflag)
   int n,vlist[6];
   int key;
   int iH1,iH2,jH1,jH2;
-  double qtmp,xtmp,ytmp,ztmp,delx,dely,delz,evdwl,ecoul;
+  double qtmp,xtmp,ytmp,ztmp,fxtmp,fytmp,fztmp,delx,dely,delz,evdwl,ecoul;
   double fraction,table;
   double r,r2inv,forcecoul,forcelj,cforce;
   double factor_coul;
@@ -118,7 +114,7 @@ void PairLJLongTIP4PLong::compute(int eflag, int vflag)
   double qqrd2e = force->qqrd2e;
   double cut_coulsqplus = (cut_coul+2.0*qdist)*(cut_coul+2.0*qdist);
 
-  int order1 = ewald_order&(1<<1), order6 = ewald_order&(1<<6);
+  int order1 = ewald_order & EWALD_COUL, order6 = ewald_order & EWALD_DISP;
   int ni;
   double *lj1i, *lj2i, *lj3i, *lj4i, *offseti;
   double g2 = g_ewald_6*g_ewald_6, g6 = g2*g2*g2, g8 = g6*g2;
@@ -136,6 +132,7 @@ void PairLJLongTIP4PLong::compute(int eflag, int vflag)
     xtmp = x[i][0];
     ytmp = x[i][1];
     ztmp = x[i][2];
+    fxtmp = fytmp = fztmp = 0.0;
     itype = type[i];
     if (itype == typeO) {
       if (hneigh[i][0] < 0) {
@@ -184,58 +181,55 @@ void PairLJLongTIP4PLong::compute(int eflag, int vflag)
         r2inv = 1.0/rsq;
         if (order6) {                   // long-range lj
           if (!ndisptablebits || rsq <= tabinnerdispsq) {
-            double rn = r2inv*r2inv*r2inv;
-            double x2 = g2*rsq, a2 = 1.0/x2;
-            x2 = a2*exp(-x2)*lj4i[jtype];
+            double r6inv = r2inv*r2inv*r2inv;
+            double r12inv = r6inv*r6inv;
+            double gr2 = g2*rsq, a2 = 1.0/gr2;
+            double expterm = a2*exp(-gr2)*lj4i[jtype];       // damped 1/r^6 reciprocal term
+            double g6term = g6*((a2+1.0)*a2+0.5)*expterm;
+            double g8term = g8*(((6.0*a2+6.0)*a2+3.0)*a2+1.0)*expterm*rsq;
             if (ni == 0) {
-              forcelj =
-                (rn*=rn)*lj1i[jtype]-g8*(((6.0*a2+6.0)*a2+3.0)*a2+1.0)*x2*rsq;
-              if (eflag)
-                evdwl = rn*lj3i[jtype]-g6*((a2+1.0)*a2+0.5)*x2;
+              forcelj = r12inv*lj1i[jtype]-g8term;
+              if (eflag) evdwl = r12inv*lj3i[jtype]-g6term;
+            } else {                  // special case
+              double factor = special_lj[ni], t = r6inv*(1.0-factor);
+              forcelj = factor*r12inv*lj1i[jtype]-g8term+t*lj2i[jtype];
+              if (eflag) evdwl = factor*r12inv*lj3i[jtype]-g6term+t*lj4i[jtype];
             }
-            else {                  // special case
-              double f = special_lj[ni], t = rn*(1.0-f);
-              forcelj = f*(rn *= rn)*lj1i[jtype]-
-                g8*(((6.0*a2+6.0)*a2+3.0)*a2+1.0)*x2*rsq+t*lj2i[jtype];
-              if (eflag)
-                evdwl = f*rn*lj3i[jtype]-g6*((a2+1.0)*a2+0.5)*x2+t*lj4i[jtype];
-            }
-          }
-          else {                                        // table real space
-            union_int_float_t disp_t;
-            disp_t.f = rsq;
-            const int disp_k = (disp_t.i & ndispmask)>>ndispshiftbits;
+          } else {                                        // table real space
+            union_int_float_t rsq_lookup;
+            rsq_lookup.f = rsq;
+            const int disp_k = (rsq_lookup.i & ndispmask)>>ndispshiftbits;
             double f_disp = (rsq-rdisptable[disp_k])*drdisptable[disp_k];
-            double rn = r2inv*r2inv*r2inv;
+            double ftable_disp = fdisptable[disp_k]+f_disp*dfdisptable[disp_k];
+            double etable_disp = edisptable[disp_k]+f_disp*dedisptable[disp_k];
+            double r6inv = r2inv*r2inv*r2inv;
+            double r12inv = r6inv*r6inv;
             if (ni == 0) {
-              forcelj = (rn*=rn)*lj1i[jtype]-(fdisptable[disp_k]+f_disp*dfdisptable[disp_k])*lj4i[jtype];
-              if (eflag) evdwl = rn*lj3i[jtype]-(edisptable[disp_k]+f_disp*dedisptable[disp_k])*lj4i[jtype];
-            }
-            else {                  // special case
-              double f = special_lj[ni], t = rn*(1.0-f);
-              forcelj = f*(rn *= rn)*lj1i[jtype]-(fdisptable[disp_k]+f_disp*dfdisptable[disp_k])*lj4i[jtype]+t*lj2i[jtype];
-              if (eflag) evdwl = f*rn*lj3i[jtype]-(edisptable[disp_k]+f_disp*dedisptable[disp_k])*lj4i[jtype]+t*lj4i[jtype];
+              forcelj = r12inv*lj1i[jtype]-ftable_disp*lj4i[jtype];
+              if (eflag) evdwl = r12inv*lj3i[jtype]-etable_disp*lj4i[jtype];
+            } else {                  // special case
+              double factor = special_lj[ni], t = r6inv*(1.0-factor);
+              forcelj = factor*r12inv*lj1i[jtype]-ftable_disp*lj4i[jtype]+t*lj2i[jtype];
+              if (eflag) evdwl = factor*r12inv*lj3i[jtype]-etable_disp*lj4i[jtype]+t*lj4i[jtype];
             }
           }
-        }
-        else {                      // cut lj
-          double rn = r2inv*r2inv*r2inv;
+        } else {                      // cut lj
+          double r6inv = r2inv*r2inv*r2inv;
           if (ni == 0) {
-            forcelj = rn*(rn*lj1i[jtype]-lj2i[jtype]);
-            if (eflag) evdwl = rn*(rn*lj3i[jtype]-lj4i[jtype])-offseti[jtype];
-          }
-          else {                    // special case
-            double f = special_lj[ni];
-            forcelj = f*rn*(rn*lj1i[jtype]-lj2i[jtype]);
+            forcelj = r6inv*(r6inv*lj1i[jtype]-lj2i[jtype]);
+            if (eflag) evdwl = r6inv*(r6inv*lj3i[jtype]-lj4i[jtype])-offseti[jtype];
+          } else {                    // special case
+            double factor = special_lj[ni];
+            forcelj = factor*r6inv*(r6inv*lj1i[jtype]-lj2i[jtype]);
             if (eflag)
-              evdwl = f * (rn*(rn*lj3i[jtype]-lj4i[jtype])-offseti[jtype]);
+              evdwl = factor * (r6inv*(r6inv*lj3i[jtype]-lj4i[jtype])-offseti[jtype]);
           }
         }
 
         forcelj *= r2inv;
-        f[i][0] += delx*forcelj;
-        f[i][1] += dely*forcelj;
-        f[i][2] += delz*forcelj;
+        fxtmp += delx*forcelj;
+        fytmp += dely*forcelj;
+        fztmp += delz*forcelj;
         f[j][0] -= delx*forcelj;
         f[j][1] -= dely*forcelj;
         f[j][2] -= delz*forcelj;
@@ -301,7 +295,7 @@ void PairLJLongTIP4PLong::compute(int eflag, int vflag)
             rsq_lookup.f = rsq;
             itable = rsq_lookup.i & ncoulmask;
             itable >>= ncoulshiftbits;
-            fraction = (rsq_lookup.f - rtable[itable]) * drtable[itable];
+            fraction = ((double) rsq_lookup.f - rtable[itable]) * drtable[itable];
             table = ftable[itable] + fraction*dftable[itable];
             forcecoul = qtmp*q[j] * table;
             if (factor_coul < 1.0) {
@@ -328,9 +322,9 @@ void PairLJLongTIP4PLong::compute(int eflag, int vflag)
           key = 0;
 
           if (itype != typeO) {
-            f[i][0] += delx * cforce;
-            f[i][1] += dely * cforce;
-            f[i][2] += delz * cforce;
+            fxtmp += delx * cforce;
+            fytmp += dely * cforce;
+            fztmp += delz * cforce;
 
             if (vflag) {
               v[0] = x[i][0] * delx * cforce;
@@ -356,9 +350,9 @@ void PairLJLongTIP4PLong::compute(int eflag, int vflag)
             fH[1] = 0.5 * alpha * fd[1];
             fH[2] = 0.5 * alpha * fd[2];
 
-            f[i][0] += fO[0];
-            f[i][1] += fO[1];
-            f[i][2] += fO[2];
+            fxtmp += fO[0];
+            fytmp += fO[1];
+            fztmp += fO[2];
 
             f[iH1][0] += fH[0];
             f[iH1][1] += fH[1];
@@ -454,6 +448,9 @@ void PairLJLongTIP4PLong::compute(int eflag, int vflag)
         }
       }
     }
+    f[i][0] += fxtmp;
+    f[i][1] += fytmp;
+    f[i][2] += fztmp;
   }
 }
 
@@ -463,7 +460,7 @@ void PairLJLongTIP4PLong::compute_inner()
 {
   int i,j,ii,jj,inum,jnum,itype,jtype;
   int iH1,iH2,jH1,jH2;
-  double qtmp,xtmp,ytmp,ztmp,delx,dely,delz;
+  double qtmp,xtmp,ytmp,ztmp,fxtmp,fytmp,fztmp,delx,dely,delz;
   double r2inv,forcecoul,forcelj,cforce;
   double fO[3],fH[3],fd[3];
   double *x1,*x2;
@@ -506,7 +503,7 @@ void PairLJLongTIP4PLong::compute_inner()
   double qqrd2e = force->qqrd2e;
   double cut_coulsqplus = (cut_coul+2.0*qdist)*(cut_coul+2.0*qdist);
 
-  int order1 = ewald_order&(1<<1);
+  int order1 = ewald_order & EWALD_COUL;
   int ni;
   double *lj1i, *lj2i;
 
@@ -523,6 +520,7 @@ void PairLJLongTIP4PLong::compute_inner()
     xtmp = x[i][0];
     ytmp = x[i][1];
     ztmp = x[i][2];
+    fxtmp = fytmp = fztmp = 0.0;
     itype = type[i];
     if (itype == typeO && order1) {
       if (hneigh[i][0] < 0) {
@@ -565,13 +563,13 @@ void PairLJLongTIP4PLong::compute_inner()
       rsq = delx*delx + dely*dely + delz*delz;
       jtype = type[j];
 
-      if (rsq < cut_ljsq[itype][jtype] && rsq < cut_out_off_sq ) {  // lj
+      if (rsq < cut_ljsq[itype][jtype] && rsq < cut_out_off_sq) {  // lj
         r2inv = 1.0/rsq;
-        double rn = r2inv*r2inv*r2inv;
-        if (ni == 0) forcelj = rn*(rn*lj1i[jtype]-lj2i[jtype]);
+        double r6inv = r2inv*r2inv*r2inv;
+        if (ni == 0) forcelj = r6inv*(r6inv*lj1i[jtype]-lj2i[jtype]);
         else {                  // special case
-          double f = special_lj[ni];
-          forcelj = f*rn*(rn*lj1i[jtype]-lj2i[jtype]);
+          double factor = special_lj[ni];
+          forcelj = factor*r6inv*(r6inv*lj1i[jtype]-lj2i[jtype]);
         }
 
         if (rsq > cut_out_on_sq) {                        // switching
@@ -580,9 +578,9 @@ void PairLJLongTIP4PLong::compute_inner()
         }
 
         forcelj *= r2inv;
-        f[i][0] += delx*forcelj;
-        f[i][1] += dely*forcelj;
-        f[i][2] += delz*forcelj;
+        fxtmp += delx*forcelj;
+        fytmp += dely*forcelj;
+        fztmp += delz*forcelj;
         f[j][0] -= delx*forcelj;
         f[j][1] -= dely*forcelj;
         f[j][2] -= delz*forcelj;
@@ -654,9 +652,9 @@ void PairLJLongTIP4PLong::compute_inner()
           // vlist stores 2,4,6 atoms whose forces contribute to virial
 
           if (itype != typeO) {
-            f[i][0] += delx * cforce;
-            f[i][1] += dely * cforce;
-            f[i][2] += delz * cforce;
+            fxtmp += delx * cforce;
+            fytmp += dely * cforce;
+            fztmp += delz * cforce;
 
           } else {
             fd[0] = delx*cforce;
@@ -671,9 +669,9 @@ void PairLJLongTIP4PLong::compute_inner()
             fH[1] = 0.5 * alpha * fd[1];
             fH[2] = 0.5 * alpha * fd[2];
 
-            f[i][0] += fO[0];
-            f[i][1] += fO[1];
-            f[i][2] += fO[2];
+            fxtmp += fO[0];
+            fytmp += fO[1];
+            fztmp += fO[2];
 
             f[iH1][0] += fH[0];
             f[iH1][1] += fH[1];
@@ -717,6 +715,9 @@ void PairLJLongTIP4PLong::compute_inner()
         }
       }
     }
+    f[i][0] += fxtmp;
+    f[i][1] += fytmp;
+    f[i][2] += fztmp;
   }
 }
 
@@ -726,7 +727,7 @@ void PairLJLongTIP4PLong::compute_middle()
 {
   int i,j,ii,jj,inum,jnum,itype,jtype;
   int iH1,iH2,jH1,jH2;
-  double qtmp,xtmp,ytmp,ztmp,delx,dely,delz;
+  double qtmp,xtmp,ytmp,ztmp,fxtmp,fytmp,fztmp,delx,dely,delz;
   double r2inv,forcecoul,forcelj,cforce;
   double fO[3],fH[3],fd[3];
   double *x1,*x2;
@@ -759,7 +760,7 @@ void PairLJLongTIP4PLong::compute_middle()
   double qqrd2e = force->qqrd2e;
   double cut_coulsqplus = (cut_coul+2.0*qdist)*(cut_coul+2.0*qdist);
 
-  int order1 = ewald_order&(1<<1);
+  int order1 = ewald_order & EWALD_COUL;
   int ni;
   double  *lj1i, *lj2i;
 
@@ -776,6 +777,7 @@ void PairLJLongTIP4PLong::compute_middle()
     xtmp = x[i][0];
     ytmp = x[i][1];
     ztmp = x[i][2];
+    fxtmp = fytmp = fztmp = 0.0;
     itype = type[i];
     if (itype == typeO && order1) {
       if (hneigh[i][0] < 0) {
@@ -818,13 +820,13 @@ void PairLJLongTIP4PLong::compute_middle()
       rsq = delx*delx + dely*dely + delz*delz;
       jtype = type[j];
 
-      if (rsq < cut_ljsq[itype][jtype] && rsq >= cut_in_off_sq && rsq <= cut_out_off_sq ) {  // lj
+      if (rsq < cut_ljsq[itype][jtype] && rsq >= cut_in_off_sq && rsq <= cut_out_off_sq) {  // lj
         r2inv = 1.0/rsq;
-        double rn = r2inv*r2inv*r2inv;
-        if (ni == 0) forcelj = rn*(rn*lj1i[jtype]-lj2i[jtype]);
+        double r6inv = r2inv*r2inv*r2inv;
+        if (ni == 0) forcelj = r6inv*(r6inv*lj1i[jtype]-lj2i[jtype]);
         else {                  // special case
-          double f = special_lj[ni];
-          forcelj = f*rn*(rn*lj1i[jtype]-lj2i[jtype]);
+          double factor = special_lj[ni];
+          forcelj = factor*r6inv*(r6inv*lj1i[jtype]-lj2i[jtype]);
         }
 
         if (rsq < cut_in_on_sq) {                                // switching
@@ -837,9 +839,9 @@ void PairLJLongTIP4PLong::compute_middle()
         }
 
         forcelj *= r2inv;
-        f[i][0] += delx*forcelj;
-        f[i][1] += dely*forcelj;
-        f[i][2] += delz*forcelj;
+        fxtmp += delx*forcelj;
+        fytmp += dely*forcelj;
+        fztmp += delz*forcelj;
         f[j][0] -= delx*forcelj;
         f[j][1] -= dely*forcelj;
         f[j][2] -= delz*forcelj;
@@ -915,9 +917,9 @@ void PairLJLongTIP4PLong::compute_middle()
           // vlist stores 2,4,6 atoms whose forces contribute to virial
 
           if (itype != typeO) {
-            f[i][0] += delx * cforce;
-            f[i][1] += dely * cforce;
-            f[i][2] += delz * cforce;
+            fxtmp += delx * cforce;
+            fytmp += dely * cforce;
+            fztmp += delz * cforce;
 
           } else {
             fd[0] = delx*cforce;
@@ -932,9 +934,9 @@ void PairLJLongTIP4PLong::compute_middle()
             fH[1] = 0.5 * alpha * fd[1];
             fH[2] = 0.5 * alpha * fd[2];
 
-            f[i][0] += fO[0];
-            f[i][1] += fO[1];
-            f[i][2] += fO[2];
+            fxtmp += fO[0];
+            fytmp += fO[1];
+            fztmp += fO[2];
 
             f[iH1][0] += fH[0];
             f[iH1][1] += fH[1];
@@ -978,6 +980,9 @@ void PairLJLongTIP4PLong::compute_middle()
         }
       }
     }
+    f[i][0] += fxtmp;
+    f[i][1] += fytmp;
+    f[i][2] += fztmp;
   }
 }
 
@@ -989,7 +994,7 @@ void PairLJLongTIP4PLong::compute_outer(int eflag, int vflag)
   int n,vlist[6];
   int key;
   int iH1,iH2,jH1,jH2;
-  double qtmp,xtmp,ytmp,ztmp,delx,dely,delz,evdwl,ecoul;
+  double qtmp,xtmp,ytmp,ztmp,fxtmp,fytmp,fztmp,delx,dely,delz,evdwl,ecoul;
   double r2inv,forcecoul,forcelj,cforce, respa_coul, respa_lj, frespa,fvirial;
   double fO[3],fH[3],fd[3],v[6];
   double *x1,*x2,*xH1,*xH2;
@@ -1030,7 +1035,7 @@ void PairLJLongTIP4PLong::compute_outer(int eflag, int vflag)
   double qqrd2e = force->qqrd2e;
   double cut_coulsqplus = (cut_coul+2.0*qdist)*(cut_coul+2.0*qdist);
 
-  int order1 = ewald_order&(1<<1), order6 = ewald_order&(1<<6);
+  int order1 = ewald_order & EWALD_COUL, order6 = ewald_order & EWALD_DISP;
   int ni;
   double *lj1i, *lj2i, *lj3i, *lj4i, *offseti;
   double g2 = g_ewald_6*g_ewald_6, g6 = g2*g2*g2, g8 = g6*g2;
@@ -1056,6 +1061,7 @@ void PairLJLongTIP4PLong::compute_outer(int eflag, int vflag)
     xtmp = x[i][0];
     ytmp = x[i][1];
     ztmp = x[i][2];
+    fxtmp = fytmp = fztmp = 0.0;
     itype = type[i];
     if (itype == typeO) {
       if (hneigh[i][0] < 0) {
@@ -1110,60 +1116,58 @@ void PairLJLongTIP4PLong::compute_outer(int eflag, int vflag)
         }
 
         r2inv = 1.0/rsq;
-        double rn = r2inv*r2inv*r2inv;
+        double r6inv = r2inv*r2inv*r2inv;
         if (respa_flag) respa_lj = ni == 0 ?                 // correct for respa
-                          frespa*rn*(rn*lj1i[jtype]-lj2i[jtype]) :
-                          frespa*rn*(rn*lj1i[jtype]-lj2i[jtype])*special_lj[ni];
+                          frespa*r6inv*(r6inv*lj1i[jtype]-lj2i[jtype]) :
+                          frespa*r6inv*(r6inv*lj1i[jtype]-lj2i[jtype])*special_lj[ni];
         if (order6) {                                        // long-range form
           if (!ndisptablebits || rsq <= tabinnerdispsq) {
-            double x2 = g2*rsq, a2 = 1.0/x2;
-            x2 = a2*exp(-x2)*lj4i[jtype];
+            double r12inv = r6inv*r6inv;
+            double gr2 = g2*rsq, a2 = 1.0/gr2;
+            double expterm = a2*exp(-gr2)*lj4i[jtype];
+            double g6term = g6*((a2+1.0)*a2+0.5)*expterm;
+            double g8term = g8*(((6.0*a2+6.0)*a2+3.0)*a2+1.0)*expterm*rsq;
             if (ni == 0) {
-              forcelj =
-                (rn*=rn)*lj1i[jtype]-g8*(((6.0*a2+6.0)*a2+3.0)*a2+1.0)*x2*rsq-respa_lj;
-              if (eflag) evdwl = rn*lj3i[jtype]-g6*((a2+1.0)*a2+0.5)*x2;
+              forcelj = r12inv*lj1i[jtype]-g8term-respa_lj;
+              if (eflag) evdwl = r12inv*lj3i[jtype]-g6term;
+            } else {                                        // correct for special
+              double factor = special_lj[ni], t = r6inv*(1.0-factor);
+              forcelj = factor*r12inv*lj1i[jtype]-g8term+t*lj2i[jtype]-respa_lj;
+              if (eflag) evdwl = factor*r12inv*lj3i[jtype]-g6term+t*lj4i[jtype];
             }
-            else {                                        // correct for special
-              double f = special_lj[ni], t = rn*(1.0-f);
-              forcelj = f*(rn *= rn)*lj1i[jtype]-
-                g8*(((6.0*a2+6.0)*a2+3.0)*a2+1.0)*x2*rsq+t*lj2i[jtype]-respa_lj;
-              if (eflag)
-                evdwl = f*rn*lj3i[jtype]-g6*((a2+1.0)*a2+0.5)*x2+t*lj4i[jtype];
-            }
-          }
-          else {                        // table real space
-            union_int_float_t disp_t;
-            disp_t.f = rsq;
-            const int disp_k = (disp_t.i & ndispmask)>>ndispshiftbits;
+          } else {                        // table real space
+            union_int_float_t rsq_lookup;
+            rsq_lookup.f = rsq;
+            const int disp_k = (rsq_lookup.i & ndispmask)>>ndispshiftbits;
             double f_disp = (rsq-rdisptable[disp_k])*drdisptable[disp_k];
+            double ftable_disp = fdisptable[disp_k]+f_disp*dfdisptable[disp_k];
+            double etable_disp = edisptable[disp_k]+f_disp*dedisptable[disp_k];
+            double r12inv = r6inv*r6inv;
             if (ni == 0) {
-              forcelj = (rn*=rn)*lj1i[jtype]-(fdisptable[disp_k]+f_disp*dfdisptable[disp_k])*lj4i[jtype]-respa_lj;
-              if (eflag) evdwl = rn*lj3i[jtype]-(edisptable[disp_k]+f_disp*dedisptable[disp_k])*lj4i[jtype];
-            }
-            else {                  // special case
-              double f = special_lj[ni], t = rn*(1.0-f);
-              forcelj = f*(rn *= rn)*lj1i[jtype]-(fdisptable[disp_k]+f_disp*dfdisptable[disp_k])*lj4i[jtype]+t*lj2i[jtype]-respa_lj;
-              if (eflag) evdwl = f*rn*lj3i[jtype]-(edisptable[disp_k]+f_disp*dedisptable[disp_k])*lj4i[jtype]+t*lj4i[jtype];
+              forcelj = r12inv*lj1i[jtype]-ftable_disp*lj4i[jtype]-respa_lj;
+              if (eflag) evdwl = r12inv*lj3i[jtype]-etable_disp*lj4i[jtype];
+            } else {                  // special case
+              double factor = special_lj[ni], t = r6inv*(1.0-factor);
+              forcelj = factor*r12inv*lj1i[jtype]-ftable_disp*lj4i[jtype]+t*lj2i[jtype]-respa_lj;
+              if (eflag) evdwl = factor*r12inv*lj3i[jtype]-etable_disp*lj4i[jtype]+t*lj4i[jtype];
             }
           }
-        }
-        else {                                                // cut form
+        } else {                                                // cut form
           if (ni == 0) {
-            forcelj = rn*(rn*lj1i[jtype]-lj2i[jtype])-respa_lj;
-            if (eflag) evdwl = rn*(rn*lj3i[jtype]-lj4i[jtype])-offseti[jtype];
-          }
-          else {                                        // correct for special
-            double f = special_lj[ni];
-            forcelj = f*rn*(rn*lj1i[jtype]-lj2i[jtype])-respa_lj;
+            forcelj = r6inv*(r6inv*lj1i[jtype]-lj2i[jtype])-respa_lj;
+            if (eflag) evdwl = r6inv*(r6inv*lj3i[jtype]-lj4i[jtype])-offseti[jtype];
+          } else {                                        // correct for special
+            double factor = special_lj[ni];
+            forcelj = factor*r6inv*(r6inv*lj1i[jtype]-lj2i[jtype])-respa_lj;
             if (eflag)
-              evdwl = f*(rn*(rn*lj3i[jtype]-lj4i[jtype])-offseti[jtype]);
+              evdwl = factor*(r6inv*(r6inv*lj3i[jtype]-lj4i[jtype])-offseti[jtype]);
           }
         }
 
         forcelj *= r2inv;
-        f[i][0] += delx*forcelj;
-        f[i][1] += dely*forcelj;
-        f[i][2] += delz*forcelj;
+        fxtmp += delx*forcelj;
+        fytmp += dely*forcelj;
+        fztmp += delz*forcelj;
         f[j][0] -= delx*forcelj;
         f[j][1] -= dely*forcelj;
         f[j][2] -= delz*forcelj;
@@ -1232,14 +1236,12 @@ void PairLJLongTIP4PLong::compute_outer(int eflag, int vflag)
               s *= g_ewald*exp(-x*x);
               forcecoul = (t *= ((((t*A5+A4)*t+A3)*t+A2)*t+A1)*s/x)+EWALD_F*s-respa_coul;
               if (eflag) ecoul = t;
-            }
-            else {                                        // correct for special
+            } else {                                        // correct for special
               r = s*(1.0-special_coul[ni])/r; s *= g_ewald*exp(-x*x);
               forcecoul = (t *= ((((t*A5+A4)*t+A3)*t+A2)*t+A1)*s/x)+EWALD_F*s-r-respa_coul;
               if (eflag) ecoul = t-r;
             }
-          }                                                // table real space
-          else {
+          } else {                                             // table real space
             if (respa_flag) {
               double r = sqrt(rsq), s = qri*q[j];
               respa_coul = ni == 0 ? frespa*s/r : frespa*s/r*special_coul[ni];
@@ -1247,17 +1249,16 @@ void PairLJLongTIP4PLong::compute_outer(int eflag, int vflag)
             union_int_float_t t;
             t.f = rsq;
             const int k = (t.i & ncoulmask) >> ncoulshiftbits;
-            double f = (t.f-rtable[k])*drtable[k], qiqj = qtmp*q[j];
+            double f = ((double)t.f-rtable[k])*drtable[k], qiqj = qtmp*q[j];
             if (ni == 0) {
               forcecoul = qiqj*(ftable[k]+f*dftable[k]);
               if (eflag) ecoul = qiqj*(etable[k]+f*detable[k]);
-            }
-            else {                                        // correct for special
+            } else {                                        // correct for special
               t.f = (1.0-special_coul[ni])*(ctable[k]+f*dctable[k]);
-              forcecoul = qiqj*(ftable[k]+f*dftable[k]-t.f);
+              forcecoul = qiqj*(ftable[k]+f*dftable[k]-(double)t.f);
               if (eflag) {
                 t.f = (1.0-special_coul[ni])*(ptable[k]+f*dptable[k]);
-                ecoul = qiqj*(etable[k]+f*detable[k]-t.f);
+                ecoul = qiqj*(etable[k]+f*detable[k]-(double)t.f);
               }
             }
           }
@@ -1277,9 +1278,9 @@ void PairLJLongTIP4PLong::compute_outer(int eflag, int vflag)
           key = 0;
 
           if (itype != typeO) {
-            f[i][0] += delx * cforce;
-            f[i][1] += dely * cforce;
-            f[i][2] += delz * cforce;
+            fxtmp += delx * cforce;
+            fytmp += dely * cforce;
+            fztmp += delz * cforce;
 
             if (vflag) {
               v[0] = x[i][0] * delx * fvirial;
@@ -1305,9 +1306,9 @@ void PairLJLongTIP4PLong::compute_outer(int eflag, int vflag)
             fH[1] = 0.5 * alpha * fd[1];
             fH[2] = 0.5 * alpha * fd[2];
 
-            f[i][0] += fO[0];
-            f[i][1] += fO[1];
-            f[i][2] += fO[2];
+            fxtmp += fO[0];
+            fytmp += fO[1];
+            fztmp += fO[2];
 
             f[iH1][0] += fH[0];
             f[iH1][1] += fH[1];
@@ -1419,6 +1420,9 @@ void PairLJLongTIP4PLong::compute_outer(int eflag, int vflag)
         }
       }
     }
+    f[i][0] += fxtmp;
+    f[i][1] += fytmp;
+    f[i][2] += fztmp;
   }
 }
 
@@ -1432,26 +1436,28 @@ void PairLJLongTIP4PLong::settings(int narg, char **arg)
 
   ewald_off = 0;
   ewald_order = 0;
-  options(arg, 6);
-  options(++arg, 1);
-  if (!comm->me && ewald_order&(1<<6))
+  options(arg, EWALD_DISP);
+  options(++arg, EWALD_COUL);
+  if (!comm->me && ewald_order & EWALD_DISP)
     error->warning(FLERR,"Mixing forced for lj coefficients");
-  if (!comm->me && ewald_order==((1<<1)|(1<<6)))
+  if (!comm->me && ewald_order == (EWALD_COUL | EWALD_DISP))
     error->warning(FLERR,
                    "Using largest cutoff for pair_style lj/long/tip4p/long");
-  if (!((ewald_order^ewald_off)&(1<<1)))
+  if (!((ewald_order^ewald_off) & EWALD_DISP))
+    dispersionflag = 0;
+  if (!((ewald_order^ewald_off) & EWALD_COUL))
     error->all(FLERR,
                "Coulomb cut not supported in pair_style lj/long/tip4p/long");
-  typeO = force->inumeric(FLERR,arg[1]);
-  typeH = force->inumeric(FLERR,arg[2]);
-  typeB = force->inumeric(FLERR,arg[3]);
-  typeA = force->inumeric(FLERR,arg[4]);
-  qdist = force->numeric(FLERR,arg[5]);
+  typeO_str = arg[1];
+  typeH_str = arg[2];
+  typeB_str = arg[3];
+  typeA_str = arg[4];
+  qdist = utils::numeric(FLERR, arg[5], false, lmp);
 
 
-  cut_lj_global = force->numeric(FLERR,arg[6]);
+  cut_lj_global = utils::numeric(FLERR, arg[6], false, lmp);
   if (narg == 8) cut_coul = cut_lj_global;
-  else cut_coul = force->numeric(FLERR,arg[7]);
+  else cut_coul = utils::numeric(FLERR, arg[7], false, lmp);
 
 
   // reset cutoffs that have been explicitly set
@@ -1462,6 +1468,25 @@ void PairLJLongTIP4PLong::settings(int narg, char **arg)
       for (j = i; j <= atom->ntypes; j++)
         if (setflag[i][j]) cut_lj[i][j] = cut_lj_global;
   }
+}
+
+/* ----------------------------------------------------------------------
+   set coeffs for one or more type pairs
+------------------------------------------------------------------------- */
+
+void PairLJLongTIP4PLong::coeff(int narg, char **arg)
+{
+  // set atom types from pair_style command unless we were restarted
+  // and the types are already set and the strings are empty.
+
+  if (!typeO_str.empty()) {
+    typeO = utils::expand_type_int(FLERR, typeO_str, Atom::ATOM, lmp, true);
+    typeH = utils::expand_type_int(FLERR, typeH_str, Atom::ATOM, lmp, true);
+    typeB = utils::expand_type_int(FLERR, typeB_str, Atom::BOND, lmp, true);
+    typeA = utils::expand_type_int(FLERR, typeA_str, Atom::ANGLE, lmp, true);
+  }
+
+  PairLJLongCoulLong::coeff(narg, arg);
 }
 
 /* ----------------------------------------------------------------------
@@ -1476,18 +1501,26 @@ void PairLJLongTIP4PLong::init_style()
     error->all(FLERR,"Pair style lj/long/tip4p/long requires newton pair on");
   if (!atom->q_flag)
     error->all(FLERR,"Pair style lj/long/tip4p/long requires atom attribute q");
-  if (force->bond == NULL)
+  if (force->bond == nullptr)
     error->all(FLERR,"Must use a bond style with TIP4P potential");
-  if (force->angle == NULL)
+  if (force->angle == nullptr)
     error->all(FLERR,"Must use an angle style with TIP4P potential");
 
   PairLJLongCoulLong::init_style();
 
   // set alpha parameter
 
-  double theta = force->angle->equilibrium_angle(typeA);
-  double blen = force->bond->equilibrium_distance(typeB);
+  const double theta = force->angle->equilibrium_angle(typeA);
+  const double blen = force->bond->equilibrium_distance(typeB);
   alpha = qdist / (cos(0.5*theta) * blen);
+
+  const double mincut = cut_coul + qdist + blen + neighbor->skin;
+  if (comm->get_comm_cutoff() < mincut) {
+    if (comm->me == 0)
+      error->warning(FLERR, "Increasing communication cutoff to {:.8} for TIP4P pair style",
+                     mincut);
+    comm->cutghostuser = mincut;
+  }
 }
 
 /* ----------------------------------------------------------------------
@@ -1530,6 +1563,8 @@ void PairLJLongTIP4PLong::write_restart_settings(FILE *fp)
   fwrite(&mix_flag,sizeof(int),1,fp);
   fwrite(&ncoultablebits,sizeof(int),1,fp);
   fwrite(&tabinner,sizeof(double),1,fp);
+  fwrite(&ewald_order,sizeof(int),1,fp);
+  fwrite(&dispersionflag,sizeof(int),1,fp);
 }
 
 /* ----------------------------------------------------------------------
@@ -1539,18 +1574,20 @@ void PairLJLongTIP4PLong::write_restart_settings(FILE *fp)
 void PairLJLongTIP4PLong::read_restart_settings(FILE *fp)
 {
   if (comm->me == 0) {
-    fread(&typeO,sizeof(int),1,fp);
-    fread(&typeH,sizeof(int),1,fp);
-    fread(&typeB,sizeof(int),1,fp);
-    fread(&typeA,sizeof(int),1,fp);
-    fread(&qdist,sizeof(double),1,fp);
+    utils::sfread(FLERR,&typeO,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&typeH,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&typeB,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&typeA,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&qdist,sizeof(double),1,fp,nullptr,error);
 
-    fread(&cut_lj_global,sizeof(double),1,fp);
-    fread(&cut_coul,sizeof(double),1,fp);
-    fread(&offset_flag,sizeof(int),1,fp);
-    fread(&mix_flag,sizeof(int),1,fp);
-    fread(&ncoultablebits,sizeof(int),1,fp);
-    fread(&tabinner,sizeof(double),1,fp);
+    utils::sfread(FLERR,&cut_lj_global,sizeof(double),1,fp,nullptr,error);
+    utils::sfread(FLERR,&cut_coul,sizeof(double),1,fp,nullptr,error);
+    utils::sfread(FLERR,&offset_flag,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&mix_flag,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&ncoultablebits,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&tabinner,sizeof(double),1,fp,nullptr,error);
+    utils::sfread(FLERR,&ewald_order,sizeof(int),1,fp,nullptr,error);
+    utils::sfread(FLERR,&dispersionflag,sizeof(int),1,fp,nullptr,error);
   }
 
   MPI_Bcast(&typeO,1,MPI_INT,0,world);
@@ -1565,6 +1602,8 @@ void PairLJLongTIP4PLong::read_restart_settings(FILE *fp)
   MPI_Bcast(&mix_flag,1,MPI_INT,0,world);
   MPI_Bcast(&ncoultablebits,1,MPI_INT,0,world);
   MPI_Bcast(&tabinner,1,MPI_DOUBLE,0,world);
+  MPI_Bcast(&ewald_order,1,MPI_INT,0,world);
+  MPI_Bcast(&dispersionflag,1,MPI_INT,0,world);
 }
 
 /* ----------------------------------------------------------------------
@@ -1600,25 +1639,22 @@ void *PairLJLongTIP4PLong::extract(const char *str, int &dim)
   if (strcmp(str,"typeB") == 0) return (void *) &typeB;
   if (strcmp(str,"cut_coul") == 0) return (void *) &cut_coul;
 
-  const char *ids[] = {
-    "B", "sigma", "epsilon", "ewald_order", "ewald_cut", "cut_coul",
-    "ewald_mix", "cut_LJ", NULL};
-  void *ptrs[] = {
-    lj4, sigma, epsilon, &ewald_order, &cut_coul, &cut_coul,
-    &mix_flag, &cut_lj_global, NULL};
-  int i;
+  // per-type-pair arrays are 2d, scalars are 0d
 
-  i=0;
-  while (ids[i] != NULL) {
-    if (i <=2) dim = 2;
-    else dim = 0;
+  dim = 2;
+  if (strcmp(str,"B") == 0) return (void *) lj4;
+  if (strcmp(str,"sigma") == 0) return (void *) sigma;
+  if (strcmp(str,"epsilon") == 0) return (void *) epsilon;
 
-    if (strcmp(ids[i],str) == 0)
-      return ptrs[i];
-
-    ++i;
-  }
-  return NULL;
+  dim = 0;
+  if (strcmp(str,"ewald_order") == 0) return (void *) &ewald_order;
+  if (strcmp(str,"ewald_cut") == 0) return (void *) &cut_coul;
+  if (strcmp(str,"ewald_mix") == 0) return (void *) &mix_flag;
+  if (strcmp(str,"cut_vdwl") == 0) return (void *) &cut_lj_global;
+  // "cut_LJ" is a deprecated alias for "cut_vdwl", kept for backward
+  // compatibility; remove after a suitable deprecation period
+  if (strcmp(str,"cut_LJ") == 0) return (void *) &cut_lj_global;
+  return nullptr;
 }
 
 /* ----------------------------------------------------------------------
@@ -1627,8 +1663,8 @@ void *PairLJLongTIP4PLong::extract(const char *str, int &dim)
 
 double PairLJLongTIP4PLong::memory_usage()
 {
-  double bytes = maxeatom * sizeof(double);
-  bytes += maxvatom*6 * sizeof(double);
-  bytes += 2 * nmax * sizeof(double);
+  double bytes = (double)maxeatom * sizeof(double);
+  bytes += (double)maxvatom*6 * sizeof(double);
+  bytes += (double)2 * nmax * sizeof(double);
   return bytes;
 }

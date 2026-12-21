@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -22,95 +23,96 @@
 ------------------------------------------------------------------------- */
 
 #include "fix_nve_spin.h"
-#include <cstring>
+
 #include "atom.h"
 #include "citeme.h"
 #include "comm.h"
 #include "domain.h"
 #include "error.h"
-#include "fix_precession_spin.h"
 #include "fix_langevin_spin.h"
+#include "fix_precession_spin.h"
 #include "fix_setforce_spin.h"
 #include "force.h"
 #include "memory.h"
 #include "modify.h"
+#include "pair_hybrid.h"
 #include "pair_spin.h"
 #include "update.h"
+
+#include <cmath>
+#include <cstring>
 
 using namespace LAMMPS_NS;
 using namespace FixConst;
 
 static const char cite_fix_nve_spin[] =
-  "fix nve/spin command:\n\n"
+  "fix nve/spin command: https://doi.org/10.1016/j.jcp.2018.06.042\n\n"
   "@article{tranchida2018massively,\n"
-  "title={Massively parallel symplectic algorithm for coupled magnetic spin "
-  "dynamics and molecular dynamics},\n"
-  "author={Tranchida, J and Plimpton, SJ and Thibaudeau, P and Thompson, AP},\n"
+  "title={Massively Parallel Symplectic Algorithm for Coupled Magnetic Spin "
+  "   Dynamics and Molecular Dynamics},\n"
+  "author={Tranchida, J and Plimpton, S J and Thibaudeau, P and Thompson, A P},\n"
   "journal={Journal of Computational Physics},\n"
   "volume={372},\n"
-  "pages={406-425},\n"
+  "pages={406--425},\n"
   "year={2018},\n"
   "publisher={Elsevier}\n"
   "doi={10.1016/j.jcp.2018.06.042}\n"
   "}\n\n";
 
-enum{NONE};
-
 /* ---------------------------------------------------------------------- */
 
 FixNVESpin::FixNVESpin(LAMMPS *lmp, int narg, char **arg) :
   Fix(lmp, narg, arg),
-  pair(NULL), spin_pairs(NULL),
-  rsec(NULL), stack_head(NULL), stack_foot(NULL),
-  backward_stacks(NULL), forward_stacks(NULL)
+  pair(nullptr), spin_pairs(nullptr), locklangevinspin(nullptr),
+  locksetforcespin(nullptr), lockprecessionspin(nullptr),
+  rsec(nullptr), stack_head(nullptr), stack_foot(nullptr),
+  backward_stacks(nullptr), forward_stacks(nullptr)
 {
   if (lmp->citeme) lmp->citeme->add(cite_fix_nve_spin);
 
-  if (narg < 4) error->all(FLERR,"Illegal fix/NVE/spin command");
+  if (narg < 4) error->all(FLERR,"Illegal fix/nve/spin command");
 
   time_integrate = 1;
-  sector_flag = NONE;
   lattice_flag = 1;
   nlocal_max = 0;
   npairs = 0;
   npairspin = 0;
 
+  // test nprec
+  nprecspin = nlangspin = nsetspin = 0;
+
   // checking if map array or hash is defined
 
-  if (atom->map_style == 0)
-    error->all(FLERR,"Fix NVE/spin requires an atom map, see atom_modify");
+  if (atom->map_style == Atom::MAP_NONE)
+    error->all(FLERR,"Fix nve/spin requires an atom map, see atom_modify");
 
-  // defining sector_flag
+  // define sector_flag
 
-  int nprocs_tmp = comm->nprocs;
-  if (nprocs_tmp == 1) {
-    sector_flag = 0;
-  } else if (nprocs_tmp >= 1) {
-    sector_flag = 1;
-  } else error->all(FLERR,"Illegal fix/NVE/spin command");
+  sector_flag = (comm->nprocs > 1) ? 1 : 0;
 
   // defining lattice_flag
+
+  // changing the lattice option, from (yes,no) -> (moving,frozen)
+  // for now, (yes,no) still works (to avoid user's confusions).
 
   int iarg = 3;
   while (iarg < narg) {
     if (strcmp(arg[iarg],"lattice") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal fix/NVE/spin command");
-      if (strcmp(arg[iarg+1],"no") == 0) lattice_flag = 0;
-      else if (strcmp(arg[iarg+1],"yes") == 0) lattice_flag = 1;
-      else error->all(FLERR,"Illegal fix/NVE/spin command");
+      if (iarg+2 > narg) error->all(FLERR,"Illegal fix/nve/spin command");
+      const std::string latarg = arg[iarg+1];
+      if ((latarg == "no") || (latarg == "off") || (latarg == "false") || (latarg == "frozen"))
+        lattice_flag = 0;
+      else if ((latarg == "yes") || (latarg == "on") || (latarg == "true") || (latarg == "moving"))
+        lattice_flag = 1;
+      else error->all(FLERR,"Illegal fix/nve/spin command");
       iarg += 2;
-    } else error->all(FLERR,"Illegal fix/NVE/spin command");
+    } else error->all(FLERR,"Illegal fix/nve/spin command");
   }
 
   // check if the atom/spin style is defined
 
   if (!atom->sp_flag)
-    error->all(FLERR,"Fix NVE/spin requires atom/spin style");
-
-  // check if sector_flag is correctly defined
-
-  if (sector_flag == 0 && nprocs_tmp > 1)
-    error->all(FLERR,"Illegal fix/NVE/spin command");
+    error->all(FLERR,"Fix nve/spin requires atom/spin style");
 
   // initialize the magnetic interaction flags
 
@@ -120,7 +122,6 @@ FixNVESpin::FixNVESpin(LAMMPS *lmp, int narg, char **arg) :
   maglangevin_flag = 0;
   tdamp_flag = temp_flag = 0;
   setforce_spin_flag = 0;
-
 }
 
 /* ---------------------------------------------------------------------- */
@@ -133,6 +134,8 @@ FixNVESpin::~FixNVESpin()
   memory->destroy(forward_stacks);
   memory->destroy(backward_stacks);
   delete [] spin_pairs;
+  delete [] locklangevinspin;
+  delete [] lockprecessionspin;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -162,15 +165,19 @@ void FixNVESpin::init()
 
   // loop 1: obtain # of Pairs, and # of Pair/Spin styles
 
-  if (force->pair_match("spin",0,0)) {        // only one Pair/Spin style
-    pair = force->pair_match("spin",0,0);
-    npairs = pair->instance_total;
+  npairspin = 0;
+  PairHybrid *hybrid = dynamic_cast<PairHybrid *>(force->pair_match("^hybrid",0));
+  if (force->pair_match("^spin",0,0)) {        // only one Pair/Spin style
+    pair = force->pair_match("^spin",0,0);
+    if (hybrid == nullptr) npairs = 1;
+    else npairs = hybrid->nstyles;
     npairspin = 1;
-  } else if (force->pair_match("spin",0,1)) { // more than one Pair/Spin style
-    pair = force->pair_match("spin",0,1);
-    npairs = pair->instance_total;
+  } else if (force->pair_match("^spin",0,1)) { // more than one Pair/Spin style
+    pair = force->pair_match("^spin",0,1);
+    if (hybrid == nullptr) npairs = 1;
+    else npairs = hybrid->nstyles;
     for (int i = 0; i<npairs; i++) {
-      if (force->pair_match("spin",0,i)) {
+      if (force->pair_match("^spin",0,i+1)) {
         npairspin ++;
       }
     }
@@ -179,26 +186,27 @@ void FixNVESpin::init()
   // init length of vector of ptrs to Pair/Spin styles
 
   if (npairspin > 0) {
+    delete[] spin_pairs;
     spin_pairs = new PairSpin*[npairspin];
   }
 
   // loop 2: fill vector with ptrs to Pair/Spin styles
 
-  int count = 0;
+  int count1 = 0;
   if (npairspin == 1) {
-    count = 1;
-    spin_pairs[0] = (PairSpin *) force->pair_match("spin",0,0);
+    count1 = 1;
+    spin_pairs[0] = dynamic_cast<PairSpin *>(force->pair_match("^spin",0,0));
   } else if (npairspin > 1) {
     for (int i = 0; i<npairs; i++) {
-      if (force->pair_match("spin",0,i)) {
-        spin_pairs[count] = (PairSpin *) force->pair_match("spin",0,i);
-        count++;
+      if (force->pair_match("^spin",0,i+1)) {
+        spin_pairs[count1] = dynamic_cast<PairSpin *>(force->pair_match("^spin",0,i+1));
+        count1++;
       }
     }
   }
 
-  if (count != npairspin)
-    error->all(FLERR,"Incorrect number of spin pairs");
+  if (count1 != npairspin)
+    error->all(FLERR,"Incorrect number of spin pair styles");
 
   // set pair/spin and long/spin flags
 
@@ -210,43 +218,48 @@ void FixNVESpin::init()
     }
   }
 
-  // ptrs FixPrecessionSpin classes
+  // set ptrs for fix precession/spin styles
+  // reset flags and cached pointers first, since the fixes
+  // may have been deleted since a previous run
 
-  int iforce;
-  for (iforce = 0; iforce < modify->nfix; iforce++) {
-    if (strstr(modify->fix[iforce]->style,"precession/spin")) {
-      precession_spin_flag = 1;
-      lockprecessionspin = (FixPrecessionSpin *) modify->fix[iforce];
-    }
+  precession_spin_flag = maglangevin_flag = setforce_spin_flag = 0;
+  locksetforcespin = nullptr;
+
+  auto precfixes = modify->get_fix_by_style("^precession/spin");
+  nprecspin = (int) precfixes.size();
+  if (nprecspin > 0) {
+    precession_spin_flag = 1;
+    delete[] lockprecessionspin;
+    lockprecessionspin = new FixPrecessionSpin*[nprecspin];
+    for (int i = 0; i < nprecspin; i++)
+      lockprecessionspin[i] = dynamic_cast<FixPrecessionSpin *>(precfixes[i]);
   }
 
-  // ptrs on the FixLangevinSpin class
+  // set ptrs for fix langevin/spin styles
 
-  for (iforce = 0; iforce < modify->nfix; iforce++) {
-    if (strstr(modify->fix[iforce]->style,"langevin/spin")) {
-      maglangevin_flag = 1;
-      locklangevinspin = (FixLangevinSpin *) modify->fix[iforce];
-    }
-  }
-
-  if (maglangevin_flag) {
-   if (locklangevinspin->tdamp_flag == 1) tdamp_flag = 1;
-   if (locklangevinspin->temp_flag == 1) temp_flag = 1;
+  auto langfixes = modify->get_fix_by_style("^langevin/spin");
+  nlangspin = (int) langfixes.size();
+  if (nlangspin > 0) {
+    maglangevin_flag = 1;
+    delete[] locklangevinspin;
+    locklangevinspin = new FixLangevinSpin*[nlangspin];
+    for (int i = 0; i < nlangspin; i++)
+      locklangevinspin[i] = dynamic_cast<FixLangevinSpin *>(langfixes[i]);
   }
 
   // ptrs FixSetForceSpin classes
 
-  for (iforce = 0; iforce < modify->nfix; iforce++) {
-    if (strstr(modify->fix[iforce]->style,"setforce/spin")) {
-      setforce_spin_flag = 1;
-      locksetforcespin = (FixSetForceSpin *) modify->fix[iforce];
-    }
+  auto setforcefixes = modify->get_fix_by_style("^setforce/spin");
+  if (!setforcefixes.empty()) {
+    setforce_spin_flag = 1;
+    locksetforcespin = dynamic_cast<FixSetForceSpin *>(setforcefixes.back());
   }
-  
+
   // setting the sector variables/lists
 
   nsectors = 0;
-  memory->create(rsec,3,"NVE/spin:rsec");
+  memory->destroy(rsec);
+  memory->create(rsec,3,"nve/spin:rsec");
 
   // perform the sectoring operation
 
@@ -255,10 +268,10 @@ void FixNVESpin::init()
   // init. size of stacking lists (sectoring)
 
   nlocal_max = atom->nlocal;
-  memory->grow(stack_head,nsectors,"NVE/spin:stack_head");
-  memory->grow(stack_foot,nsectors,"NVE/spin:stack_foot");
-  memory->grow(backward_stacks,nlocal_max,"NVE/spin:backward_stacks");
-  memory->grow(forward_stacks,nlocal_max,"NVE/spin:forward_stacks");
+  memory->grow(stack_head,nsectors,"nve/spin:stack_head");
+  memory->grow(stack_foot,nsectors,"nve/spin:stack_foot");
+  memory->grow(backward_stacks,nlocal_max,"nve/spin:backward_stacks");
+  memory->grow(forward_stacks,nlocal_max,"nve/spin:forward_stacks");
 }
 
 /* ---------------------------------------------------------------------- */
@@ -298,39 +311,41 @@ void FixNVESpin::initial_integrate(int /*vflag*/)
       comm->forward_comm();
       int i = stack_foot[j];
       while (i >= 0) {
+        const int next = forward_stacks[i];
         if (mask[i] & groupbit) {
           ComputeInteractionsSpin(i);
           AdvanceSingleSpin(i);
-          i = forward_stacks[i];
-	}
+        }
+        i = next;
       }
     }
     for (int j = nsectors-1; j >= 0; j--) {     // advance quarter s for nlocal
       comm->forward_comm();
       int i = stack_head[j];
       while (i >= 0) {
+        const int next = backward_stacks[i];
         if (mask[i] & groupbit) {
           ComputeInteractionsSpin(i);
           AdvanceSingleSpin(i);
-          i = backward_stacks[i];
-	}
+        }
+        i = next;
       }
     }
-  } else if (sector_flag == 0) {                // serial seq. update
-    comm->forward_comm();                       // comm. positions of ghost atoms
-    for (int i = 0; i < nlocal; i++){           // advance quarter s for nlocal
+  } else {                                       // serial seq. update
+    comm->forward_comm();                        // comm. positions of ghost atoms
+    for (int i = 0; i < nlocal; i++) {           // advance quarter s for nlocal
       if (mask[i] & groupbit) {
         ComputeInteractionsSpin(i);
         AdvanceSingleSpin(i);
       }
     }
-    for (int i = nlocal-1; i >= 0; i--){        // advance quarter s for nlocal
+    for (int i = nlocal-1; i >= 0; i--) {        // advance quarter s for nlocal
       if (mask[i] & groupbit) {
         ComputeInteractionsSpin(i);
         AdvanceSingleSpin(i);
       }
     }
-  } else error->all(FLERR,"Illegal fix NVE/spin command");
+  }
 
   // update x for all particles
 
@@ -351,40 +366,41 @@ void FixNVESpin::initial_integrate(int /*vflag*/)
       comm->forward_comm();
       int i = stack_foot[j];
       while (i >= 0) {
+        const int next = forward_stacks[i];
         if (mask[i] & groupbit) {
           ComputeInteractionsSpin(i);
           AdvanceSingleSpin(i);
-          i = forward_stacks[i];
-	}
+        }
+        i = next;
       }
     }
     for (int j = nsectors-1; j >= 0; j--) {     // advance quarter s for nlocal
       comm->forward_comm();
       int i = stack_head[j];
       while (i >= 0) {
+        const int next = backward_stacks[i];
         if (mask[i] & groupbit) {
           ComputeInteractionsSpin(i);
           AdvanceSingleSpin(i);
-          i = backward_stacks[i];
-	}
+        }
+        i = next;
       }
     }
-  } else if (sector_flag == 0) {                // serial seq. update
+  } else {                                      // serial seq. update
     comm->forward_comm();                       // comm. positions of ghost atoms
-    for (int i = 0; i < nlocal; i++){           // advance quarter s for nlocal-1
+    for (int i = 0; i < nlocal; i++) {          // advance quarter s for nlocal-1
       if (mask[i] & groupbit) {
         ComputeInteractionsSpin(i);
         AdvanceSingleSpin(i);
       }
     }
-    for (int i = nlocal-1; i >= 0; i--){        // advance quarter s for nlocal-1
+    for (int i = nlocal-1; i >= 0; i--) {       // advance quarter s for nlocal-1
       if (mask[i] & groupbit) {
         ComputeInteractionsSpin(i);
         AdvanceSingleSpin(i);
       }
     }
-  } else error->all(FLERR,"Illegal fix NVE/spin command");
-
+  }
 }
 
 /* ----------------------------------------------------------------------
@@ -407,8 +423,8 @@ void FixNVESpin::pre_neighbor()
 
   if (nlocal_max < nlocal) {                    // grow linked lists if necessary
     nlocal_max = nlocal;
-    memory->grow(backward_stacks,nlocal_max,"NVE/spin:backward_stacks");
-    memory->grow(forward_stacks,nlocal_max,"NVE/spin:forward_stacks");
+    memory->grow(backward_stacks,nlocal_max,"nve/spin:backward_stacks");
+    memory->grow(forward_stacks,nlocal_max,"nve/spin:forward_stacks");
   }
 
   for (int j = 0; j < nsectors; j++) {
@@ -466,17 +482,16 @@ void FixNVESpin::ComputeInteractionsSpin(int i)
   // update magnetic precession interactions
 
   if (precession_spin_flag) {
-    lockprecessionspin->compute_single_precession(i,spi,fmi);
+    for (int k = 0; k < nprecspin; k++) {
+      lockprecessionspin[k]->compute_single_precession(i,spi,fmi);
+    }
   }
 
   // update langevin damping and random force
 
   if (maglangevin_flag) {               // mag. langevin
-    if (tdamp_flag) {                   // transverse damping
-      locklangevinspin->add_tdamping(spi,fmi);
-    }
-    if (temp_flag) {                    // spin temperature
-      locklangevinspin->add_temperature(fmi);
+    for (int k = 0; k < nlangspin; k++) {
+      locklangevinspin[k]->compute_single_langevin(i,spi,fmi);
     }
   }
 
@@ -491,28 +506,15 @@ void FixNVESpin::ComputeInteractionsSpin(int i)
   fm[i][0] = fmi[0];
   fm[i][1] = fmi[1];
   fm[i][2] = fmi[2];
-
 }
 
 /* ----------------------------------------------------------------------
    divide each domain into 8 sectors
+   for triclinic boxes, the sectors are defined in lamda coordinates
 ---------------------------------------------------------------------- */
 
 void FixNVESpin::sectoring()
 {
-  int sec[3];
-  double sublo[3],subhi[3];
-  double* sublotmp = domain->sublo;
-  double* subhitmp = domain->subhi;
-  for (int dim = 0 ; dim < 3 ; dim++) {
-    sublo[dim]=sublotmp[dim];
-    subhi[dim]=subhitmp[dim];
-  }
-
-  const double rsx = subhi[0] - sublo[0];
-  const double rsy = subhi[1] - sublo[1];
-  const double rsz = subhi[2] - sublo[2];
-
   // extract larger cutoff from PairSpin styles
 
   double rv, cutoff;
@@ -524,31 +526,53 @@ void FixNVESpin::sectoring()
   }
 
   if (rv == 0.0)
-   error->all(FLERR,"Illegal sectoring operation");
+   error->all(FLERR, Error::NOLASTLINE,
+              "No suitable cutoff found for sectoring operation: rv = {}", rv);
 
-  double rax = rsx/rv;
-  double ray = rsy/rv;
-  double raz = rsz/rv;
+  // extent of the subdomain and cutoff in each direction
+  // for triclinic boxes, convert the cutoff to the lamda distance
+  //   between parallel faces of the box, same as for the ghost cutoff in Comm
 
-  sec[0] = 1;
-  sec[1] = 1;
-  sec[2] = 1;
-  if (rax >= 2.0) sec[0] = 2;
-  if (ray >= 2.0) sec[1] = 2;
-  if (raz >= 2.0) sec[2] = 2;
+  double rs[3], rcut[3];
+  if (domain->triclinic) {
+    const double *h_inv = domain->h_inv;
+    for (int d = 0; d < 3; d++) rs[d] = domain->subhi_lamda[d] - domain->sublo_lamda[d];
+    rcut[0] = rv * sqrt(h_inv[0] * h_inv[0] + h_inv[5] * h_inv[5] + h_inv[4] * h_inv[4]);
+    rcut[1] = rv * sqrt(h_inv[1] * h_inv[1] + h_inv[3] * h_inv[3]);
+    rcut[2] = rv * h_inv[2];
+  } else {
+    for (int d = 0; d < 3; d++) {
+      rs[d] = domain->subhi[d] - domain->sublo[d];
+      rcut[d] = rv;
+    }
+  }
+
+  // split a direction in two sectors only if each is at least as wide as the cutoff
+
+  int sec[3];
+  for (int d = 0; d < 3; d++) sec[d] = (rs[d] >= 2.0 * rcut[d]) ? 2 : 1;
 
   nsectors = sec[0]*sec[1]*sec[2];
 
-  if (sector_flag == 1 && nsectors != 8)
-    error->all(FLERR,"Illegal sectoring operation");
+  if (sector_flag && (nsectors != 8))
+    error->all(FLERR, Error::NOLASTLINE,
+               "Illegal sectoring operation resulting in {} sectors instead of 8", nsectors);
 
-  rsec[0] = rsx;
-  rsec[1] = rsy;
-  rsec[2] = rsz;
-  if (sec[0] == 2) rsec[0] = rsx/2.0;
-  if (sec[1] == 2) rsec[1] = rsy/2.0;
-  if (sec[2] == 2) rsec[2] = rsz/2.0;
+  for (int d = 0; d < 3; d++) rsec[d] = rs[d] / sec[d];
 
+  // known problem of the sectoring in this version, corrected in the development version:
+  // the sectors are set up only here, so when the box or the sub-domains change during a
+  // run, spins of atoms on different processes that interact can be updated at the same
+  // time, which breaks the sequential update
+
+  const bool subchange = domain->box_change || !modify->get_fix_by_style("^balance").empty();
+  if (subchange && (comm->me == 0))
+    error->warning(FLERR, "Fix nve/spin does not update its sectors when the box or the "
+                   "sub-domains change during a run (e.g. fix deform, fix npt, fix balance), "
+                   "so spins of interacting atoms on different MPI processes can be updated "
+                   "at the same time.  This is a known problem of this LAMMPS version; it is "
+                   "corrected in the LAMMPS development version and in feature releases after "
+                   "13Nov2026, which are recommended for such simulations");
 }
 
 /* ----------------------------------------------------------------------
@@ -557,21 +581,22 @@ void FixNVESpin::sectoring()
 
 int FixNVESpin::coords2sector(double *x)
 {
-  int nseci;
-  int seci[3];
-  double sublo[3];
-  double* sublotmp = domain->sublo;
-  for (int dim = 0 ; dim<3 ; dim++) {
-    sublo[dim]=sublotmp[dim];
+  double lamda[3];
+  double *xs = x;
+  double *sublo = domain->sublo;
+
+  if (domain->triclinic) {
+    domain->x2lamda(x, lamda);
+    xs = lamda;
+    sublo = domain->sublo_lamda;
   }
 
-  seci[0] = x[0] > (sublo[0] + rsec[0]);
-  seci[1] = x[1] > (sublo[1] + rsec[1]);
-  seci[2] = x[2] > (sublo[2] + rsec[2]);
+  int seci[3];
+  seci[0] = xs[0] > (sublo[0] + rsec[0]);
+  seci[1] = xs[1] > (sublo[1] + rsec[1]);
+  seci[2] = xs[2] > (sublo[2] + rsec[2]);
 
-  nseci = (seci[0] + 2*seci[1] + 4*seci[2]);
-
-  return nseci;
+  return (seci[0] + 2*seci[1] + 4*seci[2]);
 }
 
 /* ----------------------------------------------------------------------
@@ -623,7 +648,7 @@ void FixNVESpin::AdvanceSingleSpin(int i)
 
   // comm. sp[i] to atoms with same tag (for serial algo)
 
-  if (sector_flag == 0) {
+  if (!sector_flag) {
     if (sametag[i] >= 0) {
       j = sametag[i];
       while (j >= 0) {
@@ -666,4 +691,13 @@ void FixNVESpin::final_integrate()
     }
   }
 
+}
+
+/* ---------------------------------------------------------------------- */
+
+double FixNVESpin::memory_usage()
+{
+  double bytes = (double) nlocal_max * 2 * sizeof(int);     // backward_stacks + forward_stacks
+  bytes += (double) nsectors * 2 * sizeof(int);             // stack_head + stack_foot
+  return bytes;
 }

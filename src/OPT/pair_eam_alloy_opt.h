@@ -1,7 +1,7 @@
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,26 +12,24 @@
 ------------------------------------------------------------------------- */
 
 #ifdef PAIR_CLASS
-
-PairStyle(eam/alloy/opt,PairEAMAlloyOpt)
-
+// clang-format off
+PairStyle(eam/alloy/opt,PairEAMAlloyOpt);
+// clang-format on
 #else
 
 #ifndef LMP_PAIR_EAM_ALLOY_OPT_H
 #define LMP_PAIR_EAM_ALLOY_OPT_H
 
-#include "pair_eam_alloy.h"
 #include "pair_eam_opt.h"
 
 namespace LAMMPS_NS {
 
-class PairEAMAlloyOpt : public PairEAMAlloy, public PairEAMOpt {
+class PairEAMAlloyOpt : public PairEAMOpt {
  public:
   PairEAMAlloyOpt(class LAMMPS *);
-  virtual ~PairEAMAlloyOpt() {}
 };
 
-}
+}    // namespace LAMMPS_NS
 
 #endif
 #endif

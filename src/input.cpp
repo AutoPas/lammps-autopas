@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,91 +13,130 @@
 ------------------------------------------------------------------------- */
 
 #include "input.h"
-#include <mpi.h>
-#include <cstdlib>
-#include <cstring>
-#include <errno.h>
-#include <cctype>
-#include <unistd.h>
-#include <sys/stat.h>
-#include "style_command.h"
-#include "universe.h"
+
+#include "accelerator_kokkos.h"
+#include "angle.h"
 #include "atom.h"
 #include "atom_vec.h"
+#include "bond.h"
 #include "comm.h"
 #include "comm_brick.h"
 #include "comm_tiled.h"
-#include "group.h"
+#include "command.h"
+#include "compute.h"
+#include "dihedral.h"
 #include "domain.h"
-#include "output.h"
-#include "thermo.h"
+#include "error.h"
+#include "fix.h"
 #include "force.h"
-#include "pair.h"
+#include "group.h"
+#include "improper.h"
+#include "integrate.h"
+#include "kspace.h"
+#include "label_map.h"
+#include "memory.h"
 #include "min.h"
 #include "modify.h"
-#include "compute.h"
-#include "fix.h"
-#include "bond.h"
-#include "angle.h"
-#include "dihedral.h"
-#include "improper.h"
-#include "kspace.h"
-#include "update.h"
 #include "neighbor.h"
+#include "output.h"
+#include "pair.h"
 #include "special.h"
+#include "thermo.h"
 #include "timer.h"
+#include "universe.h"
+#include "update.h"
 #include "variable.h"
-#include "accelerator_kokkos.h"
-#include "error.h"
-#include "memory.h"
-#include "utils.h"
 
-#ifdef _WIN32
-#include <direct.h>
-#endif
+#include <cstring>
+#include <cerrno>
+#include <cctype>
+#include <filesystem>
+#include <memory>
 
 using namespace LAMMPS_NS;
 
-#define DELTALINE 256
-#define DELTA 4
+static constexpr int DELTALINE = 256;
+static constexpr int DELTA = 4;
+
+// maximum nesting level of input files
+static constexpr int LMP_MAXFILE = 16;
+
+/* ----------------------------------------------------------------------
+   process-global registry of command style factory functions.  Shared by all
+   LAMMPS instances and persistent across the "clear" command.  Built-in styles
+   are registered once by the generated register_command_styles(); plugins
+   add/override entries at runtime.
+------------------------------------------------------------------------- */
+
+CreatorRegistry<Input::CommandCreator> &Input::command_styles()
+{
+  static CreatorRegistry<Input::CommandCreator> registry;
+  return registry;
+}
 
 /* ---------------------------------------------------------------------- */
 
-Input::Input(LAMMPS *lmp, int argc, char **argv) : Pointers(lmp)
+/** \class LAMMPS_NS::Input
+ *  \brief Class for processing commands and input files
+ *
+\verbatim embed:rst
+
+The Input class contains methods for reading, pre-processing and
+parsing LAMMPS commands and input files and will dispatch commands
+to the respective class instances or contain the code to execute
+the commands directly.  It also contains the instance of the
+Variable class which performs computations and text substitutions.
+
+\endverbatim */
+
+/** Input class constructor
+ *
+\verbatim embed:rst
+
+This sets up the input processing, processes the *-var* and *-echo*
+command-line flags, holds the factory of commands and creates and
+initializes an instance of the Variable class.
+
+To execute a command, a specific class instance, derived from
+:cpp:class:`!Command`, is created, then its ``command()`` member
+function executed, and finally the class instance is deleted.
+
+\endverbatim
+ *
+ * \param  lmp   pointer to the base LAMMPS class
+ * \param  argc  number of entries in *argv*
+ * \param  argv  argument vector  */
+
+Input::Input(LAMMPS *lmp, int argc, char **argv) :
+    Pointers(lmp), command(nullptr), variable(nullptr), labelstr(nullptr), infiles(nullptr),
+    inlines(nullptr)
 {
-  MPI_Comm_rank(world,&me);
+  MPI_Comm_rank(world, &me);
 
   maxline = maxcopy = maxwork = 0;
-  line = copy = work = NULL;
+  line = copy = work = nullptr;
   narg = maxarg = 0;
-  arg = NULL;
+  arg = nullptr;
 
   echo_screen = 0;
   echo_log = 1;
 
   label_active = 0;
-  labelstr = NULL;
   jump_skip = 0;
+  utf8_warn = true;
 
   if (me == 0) {
     nfile = 1;
-    maxfile = 16;
-    infiles = new FILE *[maxfile];
+    infiles = new FILE *[LMP_MAXFILE];
     infiles[0] = infile;
-  } else infiles = NULL;
+    inlines = new int[LMP_MAXFILE];
+  }
 
-  variable = new Variable(lmp);
+  if (lmp->kokkos && lmp->kokkos->kokkos_exists)
+    variable = new VariableKokkos(lmp);
+  else
+    variable = new Variable(lmp);
 
-  // fill map with commands listed in style_command.h
-
-  command_map = new CommandCreatorMap();
-
-#define COMMAND_CLASS
-#define CommandStyle(key,Class) \
-  (*command_map)[#key] = &command_creator<Class>;
-#include "style_command.h"
-#undef CommandStyle
-#undef COMMAND_CLASS
 
   // process command-line args
   // check for args "-var" and "-echo"
@@ -131,66 +171,106 @@ Input::~Input()
   memory->sfree(line);
   memory->sfree(copy);
   memory->sfree(work);
-  if (labelstr) delete [] labelstr;
+  delete[] labelstr;
   memory->sfree(arg);
-  delete [] infiles;
+  delete[] infiles;
+  delete[] inlines;
   delete variable;
-
-  delete command_map;
 }
 
-/* ----------------------------------------------------------------------
-   process all input from infile
-   infile = stdin or file if command-line arg "-in" was used
-------------------------------------------------------------------------- */
+/** Process all input from the ``FILE *`` pointer *infile*
+ *
+\verbatim embed:rst
+
+This will read lines from *infile*, parse and execute them until the end
+of the file is reached.  The *infile* pointer will usually point to
+``stdin`` or the input file given with the ``-in`` command-line flag.
+
+\endverbatim */
 
 void Input::file()
 {
-  int m,n;
+  int m,n,mstart,ntriple,endfile;
+  int nline = *output->thermo->get_line();
 
-  while (1) {
+  while (true) {
 
     // read a line from input script
-    // n = length of line including str terminator, 0 if end of file
+    // when done, n = length of line including str terminator, 0 if end of file
     // if line ends in continuation char '&', concatenate next line
+    // if triple quotes are used, read until closing triple quotes
 
     if (me == 0) {
+      ntriple = 0;
+      endfile = 0;
       m = 0;
-      while (1) {
-        if (maxline-m < 2) reallocate(line,maxline,0);
 
-        // end of file reached, so break
-        // n == 0 if nothing read, else n = line with str terminator
+      while (true) {
 
-        if (fgets(&line[m],maxline-m,infile) == NULL) {
-          if (m) n = strlen(line) + 1;
-          else n = 0;
+        if (infile == nullptr) {
+          n = 0;
           break;
         }
 
-        // continue if last char read was not a newline
-        // could happen if line is very long
+        mstart = m;
 
-        m = strlen(line);
-        if (line[m-1] != '\n') continue;
+        while (true) {
+          if (maxline-m < 2) reallocate(line,maxline,0);
 
-        // continue reading if final printable char is & char
-        // or if odd number of triple quotes
-        // else break with n = line with str terminator
+          // end of file reached, so break
+          // n == 0 if nothing read, else n = line with str terminator
+
+          if (fgets(&line[m],maxline-m,infile) == nullptr) {
+            endfile = 1;
+            if (m) n = strlen(line) + 1;
+            else n = 0;
+            break;
+          }
+
+          // continue if last char read was not a newline
+          // can happen if line is very long
+
+          m += strlen(&line[m]);
+          if (line[m-1] != '\n') continue;
+          break;
+        }
+
+        if (endfile) break;
+
+        // add # of triple quotes in just-read line to ntriple
+
+        ntriple += numtriple(&line[mstart]);
+
+        // trim whitespace from end of line
+        // line[m] = last printable char
 
         m--;
         while (m >= 0 && isspace(line[m])) m--;
-        if (m < 0 || line[m] != '&') {
-          if (numtriple(line) % 2) {
-            m += 2;
-            continue;
-          }
-          line[m+1] = '\0';
-          n = m+2;
-          break;
+
+        // continue reading if final printable char is "&", count line
+
+        if (m >= 0 && line[m] == '&') {
+          ++nline;
+          continue;
         }
+
+        // continue reading if odd number of triple quotes
+
+        if (ntriple % 2) {
+          line[m+1] = '\n';
+          m += 2;
+          ++nline;
+          continue;
+        }
+
+        // done, break with n = length of line with str terminator
+
+        line[m+1] = '\0';
+        n = m+2;
+        break;
       }
     }
+    output->thermo->set_line(++nline);
 
     // bcast the line
     // if n = 0, end-of-file
@@ -200,7 +280,8 @@ void Input::file()
 
     MPI_Bcast(&n,1,MPI_INT,0,world);
     if (n == 0) {
-      if (label_active) error->all(FLERR,"Label wasn't found in input script");
+      if (label_active)
+        error->all(FLERR, Error::NOLASTLINE, "Label {} wasn't found in input script", labelstr);
       break;
     }
 
@@ -218,7 +299,7 @@ void Input::file()
     // if no command, skip to next line in input script
 
     parse();
-    if (command == NULL) continue;
+    if (command == nullptr) continue;
 
     // if scanning for label, skip command unless it's a label command
 
@@ -226,18 +307,27 @@ void Input::file()
 
     // execute the command
 
-    if (execute_command()) {
-      char *str = new char[maxline+32];
-      sprintf(str,"Unknown command: %s",line);
-      error->all(FLERR,str);
-    }
+    if (execute_command() && line)
+      error->all(FLERR, Error::COMMAND, "Unknown command: {}",line);
+    nline = *output->thermo->get_line();
   }
 }
 
-/* ----------------------------------------------------------------------
-   process all input from file at filename
-   mostly called from library interface
-------------------------------------------------------------------------- */
+/** Process all input from the file *filename*
+ *
+\verbatim embed:rst
+
+This function opens the file at the path *filename*, puts the current
+file pointer stored in *infile* on a stack and instead assigns *infile*
+with the newly opened file pointer.  Then it will call the
+:cpp:func:`Input::file() <LAMMPS_NS::Input::file()>` function to read,
+parse and execute the contents of that file.  When the end of the file
+is reached, it is closed and the previous file pointer from the infile
+file pointer stack restored to *infile*.
+
+\endverbatim
+ *
+ * \param  filename  name of file with LAMMPS commands */
 
 void Input::file(const char *filename)
 {
@@ -246,16 +336,18 @@ void Input::file(const char *filename)
   // call to file() will close filename and decrement nfile
 
   if (me == 0) {
-    if (nfile == maxfile)
-      error->one(FLERR,"Too many nested levels of input scripts");
+    if (nfile == LMP_MAXFILE)
+      error->one(FLERR, Error::NOLASTLINE, "Too many nested levels ({}) of input scripts", nfile);
 
-    infile = fopen(filename,"r");
-    if (infile == NULL) {
-      char str[128];
-      snprintf(str,128,"Cannot open input script %s",filename);
-      error->one(FLERR,str);
+    if (filename) {
+      infile = fopen(filename,"r");
+      if (infile == nullptr)
+        error->one(FLERR, Error::NOLASTLINE, "Cannot open input script {}: {}",
+                   filename, utils::getsyserror());
+      if (nfile > 0) inlines[nfile - 1] = *output->thermo->get_line();
+      inlines[nfile] = -1;
+      infiles[nfile++] = infile;
     }
-    infiles[nfile++] = infile;
   }
 
   // process contents of file
@@ -263,23 +355,34 @@ void Input::file(const char *filename)
   file();
 
   if (me == 0) {
-    fclose(infile);
-    nfile--;
-    infile = infiles[nfile-1];
+    if (filename) {
+      fclose(infile);
+      nfile--;
+      infile = infiles[nfile-1];
+      output->thermo->set_line(inlines[nfile-1]);
+    }
   }
 }
 
-/* ----------------------------------------------------------------------
-   invoke one command in single
-   first copy to line, then parse, then execute it
-   return command name to caller
-------------------------------------------------------------------------- */
+/** Process a single command from a string in *single*
+ *
+\verbatim embed:rst
 
-char *Input::one(const char *single)
+This function takes the text in *single*, makes a copy, parses that,
+executes the command and returns the name of the command (without the
+arguments).  If there was no command in *single* it will return
+``nullptr``.
+
+\endverbatim
+ *
+ * \param  single  string with LAMMPS command
+ * \return         string with name of the parsed command w/o arguments */
+
+char *Input::one(const std::string &single)
 {
-  int n = strlen(single) + 1;
+  int n = single.size() + 1;
   if (n > maxline) reallocate(line,maxline,n);
-  strcpy(line,single);
+  strcpy(line,single.c_str());
 
   // echo the command unless scanning for label
 
@@ -289,39 +392,37 @@ char *Input::one(const char *single)
   }
 
   // parse the line
-  // if no command, just return NULL
+  // if no command, just return a null pointer
 
   parse();
-  if (command == NULL) return NULL;
+  if (command == nullptr) return nullptr;
 
   // if scanning for label, skip command unless it's a label command
 
-  if (label_active && strcmp(command,"label") != 0) return NULL;
+  if (label_active && strcmp(command,"label") != 0) return nullptr;
 
   // execute the command and return its name
 
-  if (execute_command()) {
-    char *str = new char[maxline+32];
-    sprintf(str,"Unknown command: %s",line);
-    error->all(FLERR,str);
-  }
+  if (execute_command())
+    error->all(FLERR, Error::COMMAND, "Unknown command: {}",line);
 
   return command;
 }
 
 /* ----------------------------------------------------------------------
-   Send text to active echo file pointers
+   send text to active echo file pointers
 ------------------------------------------------------------------------- */
-void Input::write_echo(const char *txt)
+
+void Input::write_echo(const std::string &txt)
 {
   if (me == 0) {
-    if (echo_screen && screen) fputs(txt,screen);
-    if (echo_log && logfile) fputs(txt,logfile);
+    if (echo_screen && screen) fputs(txt.c_str(),screen);
+    if (echo_log && logfile) fputs(txt.c_str(),logfile);
   }
 }
 
 /* ----------------------------------------------------------------------
-   parse copy of command line by inserting string terminators
+   parse copy of command-line by inserting string terminators
    strip comment = all chars from # on
    replace all $ via variable substitution except within quotes
    command = first word
@@ -338,34 +439,44 @@ void Input::parse()
   if (n > maxcopy) reallocate(copy,maxcopy,n);
   strcpy(copy,line);
 
-  // strip any # comment by replacing it with 0
-  // do not strip from a # inside single/double/triple quotes
-  // quoteflag = 1,2,3 when encounter first single/double,triple quote
-  // quoteflag = 0 when encounter matching single/double,triple quote
+  // strip a # comment by replacing it with 0
+  // do not treat a # inside single/double/triple quotes as a comment
 
-  int quoteflag = 0;
+  char *ptrmatch;
   char *ptr = copy;
+
   while (*ptr) {
-    if (*ptr == '#' && !quoteflag) {
+    if (*ptr == '#') {
       *ptr = '\0';
       break;
     }
-    if (quoteflag == 0) {
-      if (strstr(ptr,"\"\"\"") == ptr) {
-        quoteflag = 3;
-        ptr += 2;
+    if (*ptr == '\'') {
+      ptrmatch = strchr(ptr+1,'\'');
+      if (ptrmatch == nullptr)
+        error->all(FLERR,"Unmatched single quote in command: {}",line);
+      ptr = ptrmatch + 1;
+    } else if (*ptr == '"') {
+      if (strstr(ptr,R"(""")") == ptr) {
+        ptrmatch = strstr(ptr+3,R"(""")");
+        if (ptrmatch == nullptr)
+          error->all(FLERR,"Unmatched triple quote in command: {}",line);
+        ptr = ptrmatch + 3;
+      } else {
+        ptrmatch = strchr(ptr+1,'"');
+        if (ptrmatch == nullptr)
+          error->all(FLERR,"Unmatched double quote in command: {}",line);
+        ptr = ptrmatch + 1;
       }
-      else if (*ptr == '"') quoteflag = 2;
-      else if (*ptr == '\'') quoteflag = 1;
-    } else {
-      if (quoteflag == 3 && strstr(ptr,"\"\"\"") == ptr) {
-        quoteflag = 0;
-        ptr += 2;
-      }
-      else if (quoteflag == 2 && *ptr == '"') quoteflag = 0;
-      else if (quoteflag == 1 && *ptr == '\'') quoteflag = 0;
-    }
-    ptr++;
+    } else ptr++;
+  }
+
+  if (utils::has_utf8(copy)) {
+    std::string buf = utils::utf8_subst(copy);
+    strcpy(copy,buf.c_str());
+    if (utf8_warn && (comm->me == 0))
+      error->warning(FLERR,"Detected non-ASCII characters in input. Will try to continue by "
+                     "replacing with ASCII equivalents where known.");
+    utf8_warn = false;
   }
 
   // perform $ variable substitution (print changes)
@@ -377,7 +488,7 @@ void Input::parse()
 
   char *next;
   command = nextword(copy,&next);
-  if (command == NULL) return;
+  if (command == nullptr) return;
 
   // point arg[] at each subsequent arg in copy string
   // nextword() inserts string terminators into copy string to delimit args
@@ -404,7 +515,7 @@ void Input::parse()
    treat text between single/double/triple quotes as one arg
    matching quote must be followed by whitespace char if not end of string
    strip quotes from returned word
-   return ptr to start of word or NULL if no word in string
+   return ptr to start of word or null pointer if no word in string
    also return next = ptr after word
 ------------------------------------------------------------------------- */
 
@@ -415,19 +526,19 @@ char *Input::nextword(char *str, char **next)
   // start = first non-whitespace char
 
   start = &str[strspn(str," \t\n\v\f\r")];
-  if (*start == '\0') return NULL;
+  if (*start == '\0') return nullptr;
 
   // if start is single/double/triple quote:
   //   start = first char beyond quote
   //   stop = first char of matching quote
   //   next = first char beyond matching quote
-  //   next must be NULL or whitespace
+  //   next must be null char or whitespace
   // if start is not single/double/triple quote:
   //   stop = first whitespace char after start
-  //   next = char after stop, or stop itself if stop is NULL
+  //   next = char after stop, or stop itself if stop is null char
 
-  if (strstr(start,"\"\"\"") == start) {
-    stop = strstr(&start[3],"\"\"\"");
+  if (strstr(start,R"(""")") == start) {
+    stop = strstr(&start[3],R"(""")");
     if (!stop) error->all(FLERR,"Unbalanced quotes in input line");
     start += 3;
     *next = stop+3;
@@ -446,7 +557,7 @@ char *Input::nextword(char *str, char **next)
     else *next = stop+1;
   }
 
-  // set stop to NULL to terminate word
+  // set stop to null char to terminate word
 
   *stop = '\0';
   return start;
@@ -463,16 +574,18 @@ void Input::substitute(char *&str, char *&str2, int &max, int &max2, int flag)
 {
   // use str2 as scratch space to expand str, then copy back to str
   // reallocate str and str2 as necessary
-  // do not replace $ inside single/double/triple quotes
-  // var = pts at variable name, ended by NULL
-  //   if $ is followed by '{', trailing '}' becomes NULL
-  //   else $x becomes x followed by NULL
+  // do not replace variables inside single/double/triple quotes
+  // var = pts at variable name, ended by null char
+  //   if $ is followed by '{', trailing '}' becomes null char
+  //   else $x becomes x followed by null char
   // beyond = points to text following variable
 
-  int i,n,paren_count;
-  char immediate[256];
-  char *var,*value,*beyond;
-  int quoteflag = 0;
+  int i,n,paren_count,nchars;
+  std::string immediate;
+  char *var,*beyond;
+  const char *value;
+  char *ptrmatch;
+
   char *ptr = str;
 
   n = strlen(str) + 1;
@@ -482,9 +595,16 @@ void Input::substitute(char *&str, char *&str2, int &max, int &max2, int flag)
 
   while (*ptr) {
 
+    // if this is not the first character and the character before ptr is a backslash
+    // do *not* expand as variable but overwrite the backslash with the $
+
+    if ((*ptr == '$') && (ptr > str) && (ptr[- 1] == '\\')) {
+
+      ptr2[-1] = *ptr++;
+
     // variable substitution
 
-    if (*ptr == '$' && !quoteflag) {
+    } else if (*ptr == '$') {
 
       // value = ptr to expanded variable
       // variable name between curly braces, e.g. ${a}
@@ -495,7 +615,7 @@ void Input::substitute(char *&str, char *&str2, int &max, int &max2, int flag)
 
         while (var[i] != '\0' && var[i] != '}') i++;
 
-        if (var[i] == '\0') error->one(FLERR,"Invalid variable name");
+        if (var[i] == '\0') error->one(FLERR,"Invalid variable name {}", var);
         var[i] = '\0';
         beyond = ptr + strlen(var) + 3;
         value = variable->retrieve(var);
@@ -507,7 +627,7 @@ void Input::substitute(char *&str, char *&str2, int &max, int &max2, int flag)
         paren_count = 0;
         i = 0;
 
-        while (var[i] != '\0' && !(var[i] == ')' && paren_count == 0)) {
+        while (var[i] != '\0' && (var[i] != ')' || paren_count != 0)) {
           switch (var[i]) {
           case '(': paren_count++; break;
           case ')': paren_count--; break;
@@ -516,7 +636,7 @@ void Input::substitute(char *&str, char *&str2, int &max, int &max2, int flag)
           i++;
         }
 
-        if (var[i] == '\0') error->one(FLERR,"Invalid immediate variable");
+        if (var[i] == '\0') error->one(FLERR,"Invalid immediate variable {}", ptr);
         var[i] = '\0';
         beyond = ptr + strlen(var) + 3;
 
@@ -529,13 +649,14 @@ void Input::substitute(char *&str, char *&str2, int &max, int &max2, int flag)
           *fmtflag='\0';
         }
 
-        // quick check for proper format string
+        // check that the format string matches the floating point value
 
-        if (!utils::strmatch(fmtstr,"%[0-9 ]*\\.[0-9]+[efgEFG]"))
-          error->all(FLERR,"Incorrect conversion in format string");
+        auto errmsg = utils::check_format(fmtstr, utils::FmtArg::FLOAT);
+        if (!errmsg.empty())
+          error->all(FLERR,"Invalid format string in immediate variable: {}", errmsg);
 
-        snprintf(immediate,256,fmtstr,variable->compute_equal(var));
-        value = immediate;
+        immediate = utils::sprintf(fmtstr, variable->compute_equal(var));
+        value = immediate.c_str();
 
       // single character variable name, e.g. $a
 
@@ -547,11 +668,9 @@ void Input::substitute(char *&str, char *&str2, int &max, int &max2, int flag)
         value = variable->retrieve(var);
       }
 
-      if (value == NULL) {
-        char str[128];
-        snprintf(str,128,"Substitution for illegal variable %s",var);
-        error->one(FLERR,str);
-      }
+      if (value == nullptr)
+        error->one(FLERR,"Substitution for illegal variable {}"+utils::errorurl(13),var);
+
       // check if storage in str2 needs to be expanded
       // re-initialize ptr and ptr2 to the point beyond the variable.
 
@@ -568,34 +687,41 @@ void Input::substitute(char *&str, char *&str2, int &max, int &max2, int flag)
         if (echo_log && logfile) fprintf(logfile,"%s%s\n",str2,beyond);
       }
 
-      continue;
-    }
+    // check for single/double/triple quotes and skip past them
 
-    // quoteflag = 1,2,3 when encounter first single/double,triple quote
-    // quoteflag = 0 when encounter matching single/double,triple quote
-    // copy 2 extra triple quote chars into str2
-
-    if (quoteflag == 0) {
-      if (strstr(ptr,"\"\"\"") == ptr) {
-        quoteflag = 3;
-        *ptr2++ = *ptr++;
-        *ptr2++ = *ptr++;
+    } else if (*ptr == '\'') {
+      ptrmatch = strchr(ptr+1,'\'');
+      if (ptrmatch == nullptr)
+        error->all(FLERR,"Unmatched single quote in command");
+      nchars = ptrmatch+1 - ptr;
+      strncpy(ptr2,ptr,nchars);
+      ptr += nchars;
+      ptr2 += nchars;
+    } else if (*ptr == '"') {
+      if (strstr(ptr,R"(""")") == ptr) {
+        ptrmatch = strstr(ptr+3,R"(""")");
+        if (ptrmatch == nullptr)
+          error->all(FLERR,"Unmatched triple quote in command");
+        nchars = ptrmatch+3 - ptr;
+        strncpy(ptr2,ptr,nchars);
+        ptr += nchars;
+        ptr2 += nchars;
+      } else {
+        ptrmatch = strchr(ptr+1,'"');
+        if (ptrmatch == nullptr)
+          error->all(FLERR,"Unmatched double quote in command");
+        nchars = ptrmatch+1 - ptr;
+        strncpy(ptr2,ptr,nchars);
+        ptr += nchars;
+        ptr2 += nchars;
       }
-      else if (*ptr == '"') quoteflag = 2;
-      else if (*ptr == '\'') quoteflag = 1;
-    } else {
-      if (quoteflag == 3 && strstr(ptr,"\"\"\"") == ptr) {
-        quoteflag = 0;
-        *ptr2++ = *ptr++;
-        *ptr2++ = *ptr++;
-      }
-      else if (quoteflag == 2 && *ptr == '"') quoteflag = 0;
-      else if (quoteflag == 1 && *ptr == '\'') quoteflag = 0;
-    }
 
-    // copy current character into str2
+    // else copy current single character into str2
 
-    *ptr2++ = *ptr++;
+    } else *ptr2++ = *ptr++;
+
+    // terminate current str2 so variable sub can perform strlen()
+
     *ptr2 = '\0';
   }
 
@@ -607,141 +733,6 @@ void Input::substitute(char *&str, char *&str2, int &max, int &max2, int flag)
 }
 
 /* ----------------------------------------------------------------------
-   expand arg to earg, for arguments with syntax c_ID[*] or f_ID[*]
-   fields to consider in input arg range from iarg to narg
-   return new expanded # of values, and copy them w/out "*" into earg
-   if any expansion occurs, earg is new allocation, must be freed by caller
-   if no expansion occurs, earg just points to arg, caller need not free
-------------------------------------------------------------------------- */
-
-int Input::expand_args(int narg, char **arg, int mode, char **&earg)
-{
-  int n,iarg,index,nlo,nhi,nmax,expandflag,icompute,ifix;
-  char *ptr1,*ptr2,*str;
-
-  ptr1 = NULL;
-  for (iarg = 0; iarg < narg; iarg++) {
-    ptr1 = strchr(arg[iarg],'*');
-    if (ptr1) break;
-  }
-
-  if (!ptr1) {
-    earg = arg;
-    return narg;
-  }
-
-  // maxarg should always end up equal to newarg, so caller can free earg
-
-  int maxarg = narg-iarg;
-  earg = (char **) memory->smalloc(maxarg*sizeof(char *),"input:earg");
-
-  int newarg = 0;
-  for (iarg = 0; iarg < narg; iarg++) {
-    expandflag = 0;
-
-    if (strncmp(arg[iarg],"c_",2) == 0 ||
-        strncmp(arg[iarg],"f_",2) == 0) {
-
-      ptr1 = strchr(&arg[iarg][2],'[');
-      if (ptr1) {
-        ptr2 = strchr(ptr1,']');
-        if (ptr2) {
-          *ptr2 = '\0';
-          if (strchr(ptr1,'*')) {
-            if (arg[iarg][0] == 'c') {
-              *ptr1 = '\0';
-              icompute = modify->find_compute(&arg[iarg][2]);
-              *ptr1 = '[';
-
-              // check for global vector/array, peratom array, local array
-
-              if (icompute >= 0) {
-                if (mode == 0 && modify->compute[icompute]->vector_flag) {
-                  nmax = modify->compute[icompute]->size_vector;
-                  expandflag = 1;
-                } else if (mode == 1 && modify->compute[icompute]->array_flag) {
-                  nmax = modify->compute[icompute]->size_array_cols;
-                  expandflag = 1;
-                } else if (modify->compute[icompute]->peratom_flag &&
-                           modify->compute[icompute]->size_peratom_cols) {
-                  nmax = modify->compute[icompute]->size_peratom_cols;
-                  expandflag = 1;
-                } else if (modify->compute[icompute]->local_flag &&
-                           modify->compute[icompute]->size_local_cols) {
-                  nmax = modify->compute[icompute]->size_local_cols;
-                  expandflag = 1;
-                }
-              }
-            } else if (arg[iarg][0] == 'f') {
-              *ptr1 = '\0';
-              ifix = modify->find_fix(&arg[iarg][2]);
-              *ptr1 = '[';
-
-              // check for global vector/array, peratom array, local array
-
-              if (ifix >= 0) {
-                if (mode == 0 && modify->fix[ifix]->vector_flag) {
-                  nmax = modify->fix[ifix]->size_vector;
-                  expandflag = 1;
-                } else if (mode == 1 && modify->fix[ifix]->array_flag) {
-                  nmax = modify->fix[ifix]->size_array_cols;
-                  expandflag = 1;
-                } else if (modify->fix[ifix]->peratom_flag &&
-                           modify->fix[ifix]->size_peratom_cols) {
-                  nmax = modify->fix[ifix]->size_peratom_cols;
-                  expandflag = 1;
-                } else if (modify->fix[ifix]->local_flag &&
-                           modify->fix[ifix]->size_local_cols) {
-                  nmax = modify->fix[ifix]->size_local_cols;
-                  expandflag = 1;
-                }
-              }
-            }
-          }
-          *ptr2 = ']';
-        }
-      }
-    }
-
-    if (expandflag) {
-      *ptr2 = '\0';
-      force->bounds(FLERR,ptr1+1,nmax,nlo,nhi);
-      *ptr2 = ']';
-      if (newarg+nhi-nlo+1 > maxarg) {
-        maxarg += nhi-nlo+1;
-        earg = (char **)
-          memory->srealloc(earg,maxarg*sizeof(char *),"input:earg");
-      }
-      for (index = nlo; index <= nhi; index++) {
-        n = strlen(arg[iarg]) + 16;   // 16 = space for large inserted integer
-        str = earg[newarg] = new char[n];
-        strncpy(str,arg[iarg],ptr1+1-arg[iarg]);
-        sprintf(&str[ptr1+1-arg[iarg]],"%d",index);
-        strcat(str,ptr2);
-        newarg++;
-      }
-
-    } else {
-      if (newarg == maxarg) {
-        maxarg++;
-        earg = (char **)
-          memory->srealloc(earg,maxarg*sizeof(char *),"input:earg");
-      }
-      n = strlen(arg[iarg]) + 1;
-      earg[newarg] = new char[n];
-      strcpy(earg[newarg],arg[iarg]);
-      newarg++;
-    }
-  }
-
-  //printf("NEWARG %d\n",newarg);
-  //for (int i = 0; i < newarg; i++)
-  //  printf("  arg %d: %s\n",i,earg[i]);
-
-  return newarg;
-}
-
-/* ----------------------------------------------------------------------
    return number of triple quotes in line
 ------------------------------------------------------------------------- */
 
@@ -749,7 +740,7 @@ int Input::numtriple(char *line)
 {
   int count = 0;
   char *ptr = line;
-  while ((ptr = strstr(ptr,"\"\"\""))) {
+  while ((ptr = strstr(ptr,R"(""")"))) {
     ptr += 3;
     count++;
   }
@@ -780,76 +771,77 @@ int Input::execute_command()
 {
   int flag = 1;
 
-  if (!strcmp(command,"clear")) clear();
-  else if (!strcmp(command,"echo")) echo();
-  else if (!strcmp(command,"if")) ifthenelse();
-  else if (!strcmp(command,"include")) include();
-  else if (!strcmp(command,"jump")) jump();
-  else if (!strcmp(command,"label")) label();
-  else if (!strcmp(command,"log")) log();
-  else if (!strcmp(command,"next")) next_command();
-  else if (!strcmp(command,"partition")) partition();
-  else if (!strcmp(command,"print")) print();
-  else if (!strcmp(command,"python")) python();
-  else if (!strcmp(command,"quit")) quit();
-  else if (!strcmp(command,"shell")) shell();
-  else if (!strcmp(command,"variable")) variable_command();
+  std::string mycmd = command;
+  if (mycmd == "clear") clear();
+  else if (mycmd == "echo") echo();
+  else if (mycmd == "if") ifthenelse();
+  else if (mycmd == "include") include();
+  else if (mycmd == "jump") jump();
+  else if (mycmd == "label") label();
+  else if (mycmd == "log") log();
+  else if (mycmd == "next") next_command();
+  else if (mycmd == "partition") partition();
+  else if (mycmd == "print") print();
+  else if (mycmd == "python") python();
+  else if (mycmd == "quit") quit();
+  else if (mycmd == "shell") shell();
+  else if (mycmd == "variable") variable_command();
 
-  else if (!strcmp(command,"angle_coeff")) angle_coeff();
-  else if (!strcmp(command,"angle_style")) angle_style();
-  else if (!strcmp(command,"atom_modify")) atom_modify();
-  else if (!strcmp(command,"atom_style")) atom_style();
-  else if (!strcmp(command,"bond_coeff")) bond_coeff();
-  else if (!strcmp(command,"bond_style")) bond_style();
-  else if (!strcmp(command,"bond_write")) bond_write();
-  else if (!strcmp(command,"boundary")) boundary();
-  else if (!strcmp(command,"box")) box();
-  else if (!strcmp(command,"comm_modify")) comm_modify();
-  else if (!strcmp(command,"comm_style")) comm_style();
-  else if (!strcmp(command,"compute")) compute();
-  else if (!strcmp(command,"compute_modify")) compute_modify();
-  else if (!strcmp(command,"dielectric")) dielectric();
-  else if (!strcmp(command,"dihedral_coeff")) dihedral_coeff();
-  else if (!strcmp(command,"dihedral_style")) dihedral_style();
-  else if (!strcmp(command,"dimension")) dimension();
-  else if (!strcmp(command,"dump")) dump();
-  else if (!strcmp(command,"dump_modify")) dump_modify();
-  else if (!strcmp(command,"fix")) fix();
-  else if (!strcmp(command,"fix_modify")) fix_modify();
-  else if (!strcmp(command,"group")) group_command();
-  else if (!strcmp(command,"improper_coeff")) improper_coeff();
-  else if (!strcmp(command,"improper_style")) improper_style();
-  else if (!strcmp(command,"kspace_modify")) kspace_modify();
-  else if (!strcmp(command,"kspace_style")) kspace_style();
-  else if (!strcmp(command,"lattice")) lattice();
-  else if (!strcmp(command,"mass")) mass();
-  else if (!strcmp(command,"min_modify")) min_modify();
-  else if (!strcmp(command,"min_style")) min_style();
-  else if (!strcmp(command,"molecule")) molecule();
-  else if (!strcmp(command,"neigh_modify")) neigh_modify();
-  else if (!strcmp(command,"neighbor")) neighbor_command();
-  else if (!strcmp(command,"newton")) newton();
-  else if (!strcmp(command,"package")) package();
-  else if (!strcmp(command,"pair_coeff")) pair_coeff();
-  else if (!strcmp(command,"pair_modify")) pair_modify();
-  else if (!strcmp(command,"pair_style")) pair_style();
-  else if (!strcmp(command,"pair_write")) pair_write();
-  else if (!strcmp(command,"processors")) processors();
-  else if (!strcmp(command,"region")) region();
-  else if (!strcmp(command,"reset_timestep")) reset_timestep();
-  else if (!strcmp(command,"restart")) restart();
-  else if (!strcmp(command,"run_style")) run_style();
-  else if (!strcmp(command,"special_bonds")) special_bonds();
-  else if (!strcmp(command,"suffix")) suffix();
-  else if (!strcmp(command,"thermo")) thermo();
-  else if (!strcmp(command,"thermo_modify")) thermo_modify();
-  else if (!strcmp(command,"thermo_style")) thermo_style();
-  else if (!strcmp(command,"timestep")) timestep();
-  else if (!strcmp(command,"timer")) timer_command();
-  else if (!strcmp(command,"uncompute")) uncompute();
-  else if (!strcmp(command,"undump")) undump();
-  else if (!strcmp(command,"unfix")) unfix();
-  else if (!strcmp(command,"units")) units();
+  else if (mycmd == "angle_coeff") angle_coeff();
+  else if (mycmd == "angle_style") angle_style();
+  else if (mycmd == "atom_modify") atom_modify();
+  else if (mycmd == "atom_style") atom_style();
+  else if (mycmd == "bond_coeff") bond_coeff();
+  else if (mycmd == "bond_style") bond_style();
+  else if (mycmd == "bond_write") bond_write();
+  else if (mycmd == "boundary") boundary();
+  else if (mycmd == "comm_modify") comm_modify();
+  else if (mycmd == "comm_style") comm_style();
+  else if (mycmd == "compute") compute();
+  else if (mycmd == "compute_modify") compute_modify();
+  else if (mycmd == "dielectric") dielectric();
+  else if (mycmd == "dihedral_coeff") dihedral_coeff();
+  else if (mycmd == "dihedral_style") dihedral_style();
+  else if (mycmd == "dimension") dimension();
+  else if (mycmd == "dump") dump();
+  else if (mycmd == "dump_modify") dump_modify();
+  else if (mycmd == "fix") fix();
+  else if (mycmd == "fix_modify") fix_modify();
+  else if (mycmd == "group") group_command();
+  else if (mycmd == "improper_coeff") improper_coeff();
+  else if (mycmd == "improper_style") improper_style();
+  else if (mycmd == "kspace_modify") kspace_modify();
+  else if (mycmd == "kspace_style") kspace_style();
+  else if (mycmd == "labelmap") labelmap();
+  else if (mycmd == "lattice") lattice();
+  else if (mycmd == "mass") mass();
+  else if (mycmd == "min_modify") min_modify();
+  else if (mycmd == "min_style") min_style();
+  else if (mycmd == "molecule") molecule();
+  else if (mycmd == "neigh_modify") neigh_modify();
+  else if (mycmd == "neighbor") neighbor_command();
+  else if (mycmd == "newton") newton();
+  else if (mycmd == "package") package();
+  else if (mycmd == "pair_coeff") pair_coeff();
+  else if (mycmd == "pair_modify") pair_modify();
+  else if (mycmd == "pair_style") pair_style();
+  else if (mycmd == "pair_write") pair_write();
+  else if (mycmd == "processors") processors();
+  else if (mycmd == "region") region();
+  else if (mycmd == "reset_timestep") reset_timestep();
+  else if (mycmd == "restart") restart();
+  else if (mycmd == "run_style") run_style();
+  else if (mycmd == "special_bonds") special_bonds();
+  else if (mycmd == "suffix") suffix();
+  else if (mycmd == "thermo") thermo();
+  else if (mycmd == "thermo_modify") thermo_modify();
+  else if (mycmd == "thermo_style") thermo_style();
+  else if (mycmd == "timestep") timestep();
+  else if (mycmd == "timer") timer_command();
+  else if (mycmd == "uncompute") uncompute();
+  else if (mycmd == "undump") undump();
+  else if (mycmd == "unfix") unfix();
+  else if (mycmd == "units") units();
 
   else flag = 0;
 
@@ -857,28 +849,37 @@ int Input::execute_command()
 
   if (flag) return 0;
 
-  // invoke commands added via style_command.h
+  // process "meta-commands", i.e. commands that may have sub-commands
+  // they return 1 if there was a match and 0 if not
 
-  if (command_map->find(command) != command_map->end()) {
-    CommandCreator command_creator = (*command_map)[command];
-    command_creator(lmp,narg,arg);
+  if (mycmd == "reset_atoms") flag = meta(mycmd);
+  if (flag) return 0;
+
+  // invoke commands added via style_command.h
+  // try suffixed version first
+
+  if (lmp->suffix_enable && lmp->non_pair_suffix()) {
+    mycmd = command + std::string("/") + lmp->non_pair_suffix();
+    if (!command_styles().contains(mycmd)) {
+      if (lmp->suffix2) {
+        mycmd = command + std::string("/") + lmp->suffix2;
+        if (!command_styles().contains(mycmd))
+          mycmd = command;
+      } else mycmd = command;
+    }
+  }
+  if (CommandCreator command_creator = command_styles().find(mycmd)) {
+    // use a unique_ptr so the command object is destroyed even if its
+    // command() method throws (e.g. an input error caught by a unit test),
+    // which otherwise leaks the partially-run command
+    std::unique_ptr<Command> cmd(command_creator(lmp));
+    cmd->command(narg,arg);
     return 0;
   }
 
   // unrecognized command
 
   return -1;
-}
-
-/* ----------------------------------------------------------------------
-   one instance per command in style_command.h
-------------------------------------------------------------------------- */
-
-template <typename T>
-void Input::command_creator(LAMMPS *lmp, int narg, char **arg)
-{
-  T cmd(lmp);
-  cmd.command(narg,arg);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -889,17 +890,24 @@ void Input::command_creator(LAMMPS *lmp, int narg, char **arg)
 
 void Input::clear()
 {
-  if (narg > 0) error->all(FLERR,"Illegal clear command");
+  if (narg > 0)
+    error->all(FLERR, Error::COMMAND, "Incorrect clear command: unexpected argument(s) found");
+  if (output->thermo) output->thermo->set_line(-1);
   lmp->destroy();
   lmp->create();
   lmp->post_create();
+
+  // reset to clean status for classes that are not re-created
+  variable->clear_in_progress();
+  error->reset_warn();
 }
 
 /* ---------------------------------------------------------------------- */
 
 void Input::echo()
 {
-  if (narg != 1) error->all(FLERR,"Illegal echo command");
+  if (narg != 1)
+    error->all(FLERR, Error::COMMAND, "Echo command expects exactly one argument");
 
   if (strcmp(arg[0],"none") == 0) {
     echo_screen = 0;
@@ -913,14 +921,14 @@ void Input::echo()
   } else if (strcmp(arg[0],"both") == 0) {
     echo_screen = 1;
     echo_log = 1;
-  } else error->all(FLERR,"Illegal echo command");
+  } else error->all(FLERR, Error::ARGZERO, "Unknown echo command keyword: {}", arg[0]);
 }
 
 /* ---------------------------------------------------------------------- */
 
 void Input::ifthenelse()
 {
-  if (narg < 3) error->all(FLERR,"Illegal if command");
+  if (narg < 3) utils::missing_cmd_args(FLERR, "if", error);
 
   // substitute for variables in Boolean expression for "if"
   // in case expression was enclosed in quotes
@@ -937,7 +945,8 @@ void Input::ifthenelse()
 
   // bound "then" commands
 
-  if (strcmp(arg[1],"then") != 0) error->all(FLERR,"Illegal if command");
+  if (strcmp(arg[1],"then") != 0)
+    error->all(FLERR, 1, R"(Illegal if command: expected "then" but found "{}")", arg[1]);
 
   int first = 2;
   int iarg = first;
@@ -952,13 +961,13 @@ void Input::ifthenelse()
 
   if (btest != 0.0) {
     int ncommands = last-first + 1;
-    if (ncommands <= 0) error->all(FLERR,"Illegal if command");
+    if (ncommands <= 0) utils::missing_cmd_args(FLERR, "if then", error);
 
-    char **commands = new char*[ncommands];
+    auto *commands = new char*[ncommands];
     ncommands = 0;
     for (int i = first; i <= last; i++) {
-      int n = strlen(arg[i]) + 1;
-      if (n == 1) error->all(FLERR,"Illegal if command");
+      n = strlen(arg[i]) + 1;
+      if (n == 1) error->all(FLERR,"Illegal if then command: execute command is empty");
       commands[ncommands] = new char[n];
       strcpy(commands[ncommands],arg[i]);
       ncommands++;
@@ -966,9 +975,9 @@ void Input::ifthenelse()
 
     for (int i = 0; i < ncommands; i++) {
       one(commands[i]);
-      delete [] commands[i];
+      delete[] commands[i];
     }
-    delete [] commands;
+    delete[] commands;
 
     return;
   }
@@ -983,7 +992,7 @@ void Input::ifthenelse()
   // bound and execute "elif" or "else" commands
 
   while (iarg != narg) {
-    if (iarg+2 > narg) error->all(FLERR,"Illegal if command");
+    if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "if then", error);
     if (strcmp(arg[iarg],"elif") == 0) {
       n = strlen(arg[iarg+1]) + 1;
       if (n > maxline) reallocate(line,maxline,n);
@@ -1005,13 +1014,14 @@ void Input::ifthenelse()
     if (btest == 0.0) continue;
 
     int ncommands = last-first + 1;
-    if (ncommands <= 0) error->all(FLERR,"Illegal if command");
+    if (ncommands <= 0) utils::missing_cmd_args(FLERR, "if elif/else", error);
 
-    char **commands = new char*[ncommands];
+    auto *commands = new char*[ncommands];
     ncommands = 0;
     for (int i = first; i <= last; i++) {
-      int n = strlen(arg[i]) + 1;
-      if (n == 1) error->all(FLERR,"Illegal if command");
+      n = strlen(arg[i]) + 1;
+      if (n == 1)
+        error->all(FLERR,"Illegal if elif/else command: execute command is empty");
       commands[ncommands] = new char[n];
       strcpy(commands[ncommands],arg[i]);
       ncommands++;
@@ -1021,9 +1031,9 @@ void Input::ifthenelse()
 
     for (int i = 0; i < ncommands; i++) {
       one(commands[i]);
-      delete [] commands[i];
+      delete[] commands[i];
     }
-    delete [] commands;
+    delete[] commands;
 
     return;
   }
@@ -1033,18 +1043,24 @@ void Input::ifthenelse()
 
 void Input::include()
 {
-  if (narg != 1) error->all(FLERR,"Illegal include command");
+  if (narg != 1)
+    error->all(FLERR, Error::COMMAND, "Illegal include command. Must name one file to include.");
 
   if (me == 0) {
-    if (nfile == maxfile)
-      error->one(FLERR,"Too many nested levels of input scripts");
+    if (nfile == LMP_MAXFILE)
+      error->one(FLERR, Error::COMMAND, "Too many nested levels ({}) of input scripts", nfile);
 
-    infile = fopen(arg[0],"r");
-    if (infile == NULL) {
-      char str[128];
-      snprintf(str,128,"Cannot open input script %s",arg[0]);
-      error->one(FLERR,str);
-    }
+    // expand variables
+    int n = strlen(arg[0]) + 1;
+    if (n > maxline) reallocate(line,maxline,n);
+    strcpy(line,arg[0]);
+    substitute(line,work,maxline,maxwork,0);
+
+    infile = fopen(line,"r");
+    if (infile == nullptr)
+      error->one(FLERR, Error::NOLASTLINE, "Cannot open input script in 'include {}' command: {}",
+                 line, utils::getsyserror());
+
     infiles[nfile++] = infile;
   }
 
@@ -1063,7 +1079,9 @@ void Input::include()
 
 void Input::jump()
 {
-  if (narg < 1 || narg > 2) error->all(FLERR,"Illegal jump command");
+  if (narg < 1 || narg > 2)
+    error->all(FLERR, Error::COMMAND,
+               "Illegal jump command: expected 1 or 2 argument(s) but found {}", narg);
 
   if (jump_skip) {
     jump_skip = 0;
@@ -1071,25 +1089,24 @@ void Input::jump()
   }
 
   if (me == 0) {
-    if (strcmp(arg[0],"SELF") == 0) rewind(infile);
-    else {
+    output->thermo->set_line(-1);
+    if (strcmp(arg[0],"SELF") == 0) {
+      rewind(infile);
+    } else {
       if (infile && infile != stdin) fclose(infile);
       infile = fopen(arg[0],"r");
-      if (infile == NULL) {
-        char str[128];
-        snprintf(str,128,"Cannot open input script %s",arg[0]);
-        error->one(FLERR,str);
-      }
+      if (infile == nullptr)
+        error->one(FLERR, Error::ARGZERO, "Cannot open input script {}: {}", arg[0],
+                   utils::getsyserror());
+      inlines[nfile-1] = -1;
       infiles[nfile-1] = infile;
     }
   }
 
   if (narg == 2) {
     label_active = 1;
-    if (labelstr) delete [] labelstr;
-    int n = strlen(arg[1]) + 1;
-    labelstr = new char[n];
-    strcpy(labelstr,arg[1]);
+    delete[] labelstr;
+    labelstr = utils::strdup(arg[1]);
   }
 }
 
@@ -1097,7 +1114,8 @@ void Input::jump()
 
 void Input::label()
 {
-  if (narg != 1) error->all(FLERR,"Illegal label command");
+  if (narg != 1) error->all(FLERR, Error::COMMAND,
+                            "Illegal label command: expected 1 argument but found {}", narg);
   if (label_active && strcmp(labelstr,arg[0]) == 0) label_active = 0;
 }
 
@@ -1105,26 +1123,25 @@ void Input::label()
 
 void Input::log()
 {
-  if (narg > 2) error->all(FLERR,"Illegal log command");
-
+  if ((narg < 1) || (narg > 2))
+    error->all(FLERR, Error::COMMAND,
+               "Illegal log command: expected 1 or 2 argument(s) but found {}", narg);
   int appendflag = 0;
   if (narg == 2) {
     if (strcmp(arg[1],"append") == 0) appendflag = 1;
-    else error->all(FLERR,"Illegal log command");
+    else error->all(FLERR, 1, "Unknown log keyword: {}", arg[1]);
   }
 
   if (me == 0) {
     if (logfile) fclose(logfile);
-    if (strcmp(arg[0],"none") == 0) logfile = NULL;
+    if (strcmp(arg[0],"none") == 0) logfile = nullptr;
     else {
       if (appendflag) logfile = fopen(arg[0],"a");
       else logfile = fopen(arg[0],"w");
 
-      if (logfile == NULL) {
-        char str[128];
-        snprintf(str,128,"Cannot open logfile %s",arg[0]);
-        error->one(FLERR,str);
-      }
+      if (logfile == nullptr)
+        error->one(FLERR, Error::ARGZERO, "Cannot open logfile {}: {}", arg[0],
+                   utils::getsyserror());
     }
     if (universe->nworlds == 1) universe->ulogfile = logfile;
   }
@@ -1141,32 +1158,26 @@ void Input::next_command()
 
 void Input::partition()
 {
-  if (narg < 3) error->all(FLERR,"Illegal partition command");
-
-  int yesflag = 0;
-  if (strcmp(arg[0],"yes") == 0) yesflag = 1;
-  else if (strcmp(arg[0],"no") == 0) yesflag = 0;
-  else error->all(FLERR,"Illegal partition command");
+  if (narg < 3) utils::missing_cmd_args(FLERR, "partition", error);
 
   int ilo,ihi;
-  force->bounds(FLERR,arg[1],universe->nworlds,ilo,ihi);
+  int yesflag = utils::logical(FLERR,arg[0],false,lmp);
+  utils::bounds(FLERR,arg[1],1,universe->nworlds,ilo,ihi,error);
 
-  // copy original line to copy, since will use strtok() on it
-  // ptr = start of 4th word
+  // new command starts at the 3rd argument,
+  // which must not be another partition command
 
-  strcpy(copy,line);
-  char *ptr = strtok(copy," \t\n\r\f");
-  ptr = strtok(NULL," \t\n\r\f");
-  ptr = strtok(NULL," \t\n\r\f");
-  ptr += strlen(ptr) + 1;
-  ptr += strspn(ptr," \t\n\r\f");
+  if (strcmp(arg[2],"partition") == 0)
+    error->all(FLERR, 2, "Illegal partition command argument");
 
-  // execute the remaining command line on requested partitions
+  char *cmd = strstr(line,arg[2]);
+
+  // execute the remaining command-line on requested partitions
 
   if (yesflag) {
-    if (universe->iworld+1 >= ilo && universe->iworld+1 <= ihi) one(ptr);
+    if (universe->iworld+1 >= ilo && universe->iworld+1 <= ihi) one(cmd);
   } else {
-    if (universe->iworld+1 < ilo || universe->iworld+1 > ihi) one(ptr);
+    if (universe->iworld+1 < ilo || universe->iworld+1 > ihi) one(cmd);
   }
 }
 
@@ -1174,10 +1185,10 @@ void Input::partition()
 
 void Input::print()
 {
-  if (narg < 1) error->all(FLERR,"Illegal print command");
+  if (narg < 1) utils::missing_cmd_args(FLERR, "print", error);
 
   // copy 1st arg back into line (copy is being used)
-  // check maxline since arg[0] could have been exanded by variables
+  // check maxline since arg[0] could have been expanded by variables
   // substitute for $ variables (no printing) and print arg
 
   int n = strlen(arg[0]) + 1;
@@ -1187,38 +1198,33 @@ void Input::print()
 
   // parse optional args
 
-  FILE *fp = NULL;
+  FILE *fp = nullptr;
   int screenflag = 1;
   int universeflag = 0;
 
   int iarg = 1;
   while (iarg < narg) {
     if (strcmp(arg[iarg],"file") == 0 || strcmp(arg[iarg],"append") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal print command");
+      if (iarg+2 > narg)
+        error->all(FLERR, iarg, "Illegal print {} command: missing argument(s)", arg[iarg]);
       if (me == 0) {
-        if (fp != NULL) fclose(fp);
+        if (fp != nullptr) fclose(fp);
         if (strcmp(arg[iarg],"file") == 0) fp = fopen(arg[iarg+1],"w");
         else fp = fopen(arg[iarg+1],"a");
-        if (fp == NULL) {
-          char str[128];
-          snprintf(str,128,"Cannot open print file %s",arg[iarg+1]);
-          error->one(FLERR,str);
-        }
+        if (fp == nullptr)
+          error->one(FLERR, iarg+1, "Cannot open print file {}: {}", arg[iarg+1],
+                     utils::getsyserror());
       }
       iarg += 2;
     } else if (strcmp(arg[iarg],"screen") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal print command");
-      if (strcmp(arg[iarg+1],"yes") == 0) screenflag = 1;
-      else if (strcmp(arg[iarg+1],"no") == 0) screenflag = 0;
-      else error->all(FLERR,"Illegal print command");
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "print screen", error);
+      screenflag = utils::logical(FLERR,arg[iarg+1],false,lmp);
       iarg += 2;
     } else if (strcmp(arg[iarg],"universe") == 0) {
-      if (iarg+2 > narg) error->all(FLERR,"Illegal print command");
-      if (strcmp(arg[iarg+1],"yes") == 0) universeflag = 1;
-      else if (strcmp(arg[iarg+1],"no") == 0) universeflag = 0;
-      else error->all(FLERR,"Illegal print command");
+      if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "print universe", error);
+      universeflag = utils::logical(FLERR,arg[iarg+1],false,lmp);
       iarg += 2;
-    } else error->all(FLERR,"Illegal print command");
+    } else error->all(FLERR, iarg, "Unknown print keyword: {}", arg[iarg]);
   }
 
   if (me == 0) {
@@ -1247,121 +1253,101 @@ void Input::python()
 void Input::quit()
 {
   if (narg == 0) error->done(0); // 1 would be fully backwards compatible
-  if (narg == 1) error->done(force->inumeric(FLERR,arg[0]));
-  error->all(FLERR,"Illegal quit command");
+  if (narg == 1) error->done(utils::inumeric(FLERR,arg[0],false,lmp));
+  error->all(FLERR, Error::COMMAND,
+             "Illegal quit command: expected at most one argument but found {}", narg);
 }
 
 /* ---------------------------------------------------------------------- */
-
-char *shell_failed_message(const char* cmd, int errnum)
-{
-  const char *errmsg = strerror(errnum);
-  int len = strlen(cmd)+strlen(errmsg)+64;
-  char *msg = new char[len];
-  sprintf(msg,"Shell command '%s' failed with error '%s'", cmd, errmsg);
-  return msg;
-}
 
 void Input::shell()
 {
   int rv,err;
 
-  if (narg < 1) error->all(FLERR,"Illegal shell command");
+  if (narg < 1) utils::missing_cmd_args(FLERR, "shell", error);
 
   if (strcmp(arg[0],"cd") == 0) {
-    if (narg != 2) error->all(FLERR,"Illegal shell cd command");
-    rv = (chdir(arg[1]) < 0) ? errno : 0;
+    if (narg != 2) error->all(FLERR,"Illegal shell command: expected 2 argument but found {}", narg);
+    rv = (platform::chdir(arg[1]) < 0) ? errno : 0;
     MPI_Reduce(&rv,&err,1,MPI_INT,MPI_MAX,0,world);
+    errno = err;
     if (me == 0 && err != 0) {
-      char *message = shell_failed_message("cd",err);
-      error->warning(FLERR,message);
-      delete [] message;
+      error->warning(FLERR, "Shell command 'cd {}' failed with error '{}'", arg[1], utils::getsyserror());
     }
-
   } else if (strcmp(arg[0],"mkdir") == 0) {
-    if (narg < 2) error->all(FLERR,"Illegal shell mkdir command");
-    if (me == 0)
+    if (narg < 2) utils::missing_cmd_args(FLERR, "shell mkdir", error);
+    if (me == 0) {
       for (int i = 1; i < narg; i++) {
-#if defined(_WIN32)
-        rv = _mkdir(arg[i]);
-#else
-        rv = mkdir(arg[i], S_IRWXU | S_IRGRP | S_IXGRP);
-#endif
-        if (rv < 0) {
-          char *message = shell_failed_message("mkdir",errno);
-          error->warning(FLERR,message);
-          delete [] message;
-        }
+        rv = (platform::mkdir(arg[i]) < 0) ? errno : 0;
+        if (rv != 0)
+          error->warning(FLERR, "Shell command 'mkdir {}' failed with error '{}'", arg[i],
+                         utils::getsyserror());
       }
-
-  } else if (strcmp(arg[0],"mv") == 0) {
-    if (narg != 3) error->all(FLERR,"Illegal shell mv command");
-    rv = (rename(arg[1],arg[2]) < 0) ? errno : 0;
-    MPI_Reduce(&rv,&err,1,MPI_INT,MPI_MAX,0,world);
-    if (me == 0 && err != 0) {
-      char *message = shell_failed_message("mv",err);
-      error->warning(FLERR,message);
-      delete [] message;
     }
-
+  } else if (strcmp(arg[0],"mv") == 0) {
+    if (narg != 3) error->all(FLERR,"Illegal shell command: expected 3 argument but found {}", narg);
+    if (me == 0) {
+      if (std::filesystem::is_directory(arg[2])) {
+        if (system(fmt::format("mv {} {}", arg[1], arg[2]).c_str()))
+          error->warning(FLERR,"Shell command 'mv {} {}' returned with non-zero status", arg[1], arg[2]);
+      } else {
+        if (rename(arg[1],arg[2]) < 0) {
+          error->warning(FLERR, "Shell command 'mv {} {}' failed with error '{}'",
+                         arg[1],arg[2],utils::getsyserror());
+        }
+      }
+    }
   } else if (strcmp(arg[0],"rm") == 0) {
-    if (narg < 2) error->all(FLERR,"Illegal shell rm command");
-    if (me == 0)
-      for (int i = 1; i < narg; i++) {
-        if (unlink(arg[i]) < 0) {
-          char *message = shell_failed_message("rm",errno);
-          error->warning(FLERR,message);
-          delete [] message;
-        }
+    if (narg < 2) utils::missing_cmd_args(FLERR, "shell rm", error);
+    if (me == 0) {
+      int i = 1;
+      bool warn = true;
+      if (strcmp(arg[i], "-f") == 0) {
+        warn = false;
+        ++i;
       }
-
+      for (;i < narg; i++) {
+        if (platform::unlink(arg[i]) < 0)
+          if (warn)
+            error->warning(FLERR, "Shell command 'rm {}' failed with error '{}'",
+                           arg[i], utils::getsyserror());
+      }
+    }
   } else if (strcmp(arg[0],"rmdir") == 0) {
-    if (narg < 2) error->all(FLERR,"Illegal shell rmdir command");
-    if (me == 0)
+    if (narg < 2) utils::missing_cmd_args(FLERR, "shell rmdir", error);
+    if (me == 0) {
       for (int i = 1; i < narg; i++) {
-        if (rmdir(arg[i]) < 0) {
-          char *message = shell_failed_message("rmdir",errno);
-          error->warning(FLERR,message);
-          delete [] message;
-        }
+        if (platform::rmdir(arg[i]) < 0)
+          error->warning(FLERR, "Shell command 'rmdir {}' failed with error '{}'",
+                         arg[i], utils::getsyserror());
       }
-
+    }
   } else if (strcmp(arg[0],"putenv") == 0) {
-    if (narg < 2) error->all(FLERR,"Illegal shell putenv command");
+    if (narg < 2) utils::missing_cmd_args(FLERR, "shell putenv", error);
     for (int i = 1; i < narg; i++) {
-      char *ptr = strdup(arg[i]);
       rv = 0;
-#ifdef _WIN32
-      if (ptr != NULL) rv = _putenv(ptr);
-#else
-      if (ptr != NULL) rv = putenv(ptr);
-#endif
+      if (arg[i]) rv = platform::putenv(arg[i]);
       rv = (rv < 0) ? errno : 0;
       MPI_Reduce(&rv,&err,1,MPI_INT,MPI_MAX,0,world);
-      if (me == 0 && err != 0) {
-        char *message = shell_failed_message("putenv",err);
-        error->warning(FLERR,message);
-        delete [] message;
-      }
+      errno = err;
+      if (me == 0 && err != 0)
+        error->warning(FLERR, "Shell command 'putenv {}' failed with error '{}'",
+                       arg[i], utils::getsyserror());
     }
 
-  // use work string to concat args back into one string separated by spaces
-  // invoke string in shell via system()
+  // concat arguments and invoke string in shell via system()
 
   } else {
-    int n = 0;
-    for (int i = 0; i < narg; i++) n += strlen(arg[i]) + 1;
-    if (n > maxwork) reallocate(work,maxwork,n);
+    if (me == 0) {
+      std::string cmd = arg[0];
+      for (int i = 1; i < narg; i++) {
+        cmd += " ";
+        cmd += arg[i];
+      }
 
-    strcpy(work,arg[0]);
-    for (int i = 1; i < narg; i++) {
-      strcat(work," ");
-      strcat(work,arg[i]);
+      if (system(cmd.c_str()) != 0)
+        error->warning(FLERR, "Shell command {} returned with non-zero status", cmd);
     }
-
-    if (me == 0)
-      if (system(work) != 0)
-        error->warning(FLERR,"Shell command returned with non-zero status");
   }
 }
 
@@ -1385,21 +1371,25 @@ void Input::variable_command()
 void Input::angle_coeff()
 {
   if (domain->box_exist == 0)
-    error->all(FLERR,"Angle_coeff command before simulation box is defined");
-  if (force->angle == NULL)
-    error->all(FLERR,"Angle_coeff command before angle_style is defined");
+    error->all(FLERR, Error::COMMAND, "Angle_coeff command before simulation box is defined"
+               + utils::errorurl(33));
+  if (force->angle == nullptr)
+    error->all(FLERR, Error::COMMAND, "Angle_coeff command before angle_style is defined");
   if (atom->avec->angles_allow == 0)
-    error->all(FLERR,"Angle_coeff command when no angles allowed");
+    error->all(FLERR, Error::COMMAND, "Angle_coeff command when no angles are allowed");
+  char *newarg = utils::expand_type(FLERR, arg[0], Atom::ANGLE, lmp);
+  if (newarg) arg[0] = newarg;
   force->angle->coeff(narg,arg);
+  delete[] newarg;
 }
 
 /* ---------------------------------------------------------------------- */
 
 void Input::angle_style()
 {
-  if (narg < 1) error->all(FLERR,"Illegal angle_style command");
+  if (narg < 1) utils::missing_cmd_args(FLERR, "angle_style", error);
   if (atom->avec->angles_allow == 0)
-    error->all(FLERR,"Angle_style command when no angles allowed");
+    error->all(FLERR, Error::COMMAND, "Angle_style command when no angles are allowed");
   force->create_angle(arg[0],1);
   if (force->angle) force->angle->settings(narg-1,&arg[1]);
 }
@@ -1415,9 +1405,10 @@ void Input::atom_modify()
 
 void Input::atom_style()
 {
-  if (narg < 1) error->all(FLERR,"Illegal atom_style command");
+  if (narg < 1) utils::missing_cmd_args(FLERR, "atom_style", error);
   if (domain->box_exist)
-    error->all(FLERR,"Atom_style command after simulation box is defined");
+    error->all(FLERR, Error::COMMAND, "Atom_style command after simulation box is defined"
+               + utils::errorurl(34));
   atom->create_avec(arg[0],narg-1,&arg[1],1);
 }
 
@@ -1426,21 +1417,25 @@ void Input::atom_style()
 void Input::bond_coeff()
 {
   if (domain->box_exist == 0)
-    error->all(FLERR,"Bond_coeff command before simulation box is defined");
-  if (force->bond == NULL)
-    error->all(FLERR,"Bond_coeff command before bond_style is defined");
+    error->all(FLERR, Error::COMMAND,
+               "Bond_coeff command before simulation box is defined" + utils::errorurl(33));
+  if (force->bond == nullptr)
+    error->all(FLERR, Error::COMMAND, "Bond_coeff command before bond_style is defined");
   if (atom->avec->bonds_allow == 0)
-    error->all(FLERR,"Bond_coeff command when no bonds allowed");
+    error->all(FLERR, Error::COMMAND, "Bond_coeff command when no bonds are allowed");
+  char *newarg = utils::expand_type(FLERR, arg[0], Atom::BOND, lmp);
+  if (newarg) arg[0] = newarg;
   force->bond->coeff(narg,arg);
+  delete[] newarg;
 }
 
 /* ---------------------------------------------------------------------- */
 
 void Input::bond_style()
 {
-  if (narg < 1) error->all(FLERR,"Illegal bond_style command");
+  if (narg < 1) utils::missing_cmd_args(FLERR, "bond_style", error);
   if (atom->avec->bonds_allow == 0)
-    error->all(FLERR,"Bond_style command when no bonds allowed");
+    error->all(FLERR, Error::COMMAND, "Bond_style command when no bonds allowed");
   force->create_bond(arg[0],1);
   if (force->bond) force->bond->settings(narg-1,&arg[1]);
 }
@@ -1450,9 +1445,9 @@ void Input::bond_style()
 void Input::bond_write()
 {
   if (atom->avec->bonds_allow == 0)
-    error->all(FLERR,"Bond_write command when no bonds allowed");
-  if (force->bond == NULL)
-    error->all(FLERR,"Bond_write command before bond_style is defined");
+    error->all(FLERR, Error::COMMAND, "Bond_write command when no bonds allowed");
+  if (force->bond == nullptr)
+    error->all(FLERR, Error::COMMAND, "Bond_write command before bond_style is defined");
   else force->bond->write_file(narg,arg);
 }
 
@@ -1461,17 +1456,9 @@ void Input::bond_write()
 void Input::boundary()
 {
   if (domain->box_exist)
-    error->all(FLERR,"Boundary command after simulation box is defined");
+    error->all(FLERR, Error::COMMAND, "Boundary command after simulation box is defined"
+               + utils::errorurl(34));
   domain->set_boundary(narg,arg,0);
-}
-
-/* ---------------------------------------------------------------------- */
-
-void Input::box()
-{
-  if (domain->box_exist)
-    error->all(FLERR,"Box command after simulation box is defined");
-  domain->set_box(narg,arg);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1485,21 +1472,19 @@ void Input::comm_modify()
 
 void Input::comm_style()
 {
-  if (narg < 1) error->all(FLERR,"Illegal comm_style command");
+  if (narg < 1) utils::missing_cmd_args(FLERR, "comm_style", error);
   if (strcmp(arg[0],"brick") == 0) {
-    if (comm->style == 0) return;
+    if (comm->style == Comm::BRICK) return;
     Comm *oldcomm = comm;
     comm = new CommBrick(lmp,oldcomm);
     delete oldcomm;
   } else if (strcmp(arg[0],"tiled") == 0) {
-    if (comm->style == 1) return;
+    if (comm->style == Comm::TILED) return;
     Comm *oldcomm = comm;
-
     if (lmp->kokkos) comm = new CommTiledKokkos(lmp,oldcomm);
     else comm = new CommTiled(lmp,oldcomm);
-
     delete oldcomm;
-  } else error->all(FLERR,"Illegal comm_style command");
+  } else error->all(FLERR, Error::ARGZERO, "Unknown comm_style argument: {}", arg[0]);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1521,7 +1506,7 @@ void Input::compute_modify()
 void Input::dielectric()
 {
   if (narg != 1) error->all(FLERR,"Illegal dielectric command");
-  force->dielectric = force->numeric(FLERR,arg[0]);
+  force->dielectric = utils::numeric(FLERR,arg[0],false,lmp);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1529,21 +1514,25 @@ void Input::dielectric()
 void Input::dihedral_coeff()
 {
   if (domain->box_exist == 0)
-    error->all(FLERR,"Dihedral_coeff command before simulation box is defined");
-  if (force->dihedral == NULL)
-    error->all(FLERR,"Dihedral_coeff command before dihedral_style is defined");
+    error->all(FLERR, Error::COMMAND, "Dihedral_coeff command before simulation box is defined"
+               + utils::errorurl(33));
+  if (force->dihedral == nullptr)
+    error->all(FLERR, Error::COMMAND, "Dihedral_coeff command before dihedral_style is defined");
   if (atom->avec->dihedrals_allow == 0)
-    error->all(FLERR,"Dihedral_coeff command when no dihedrals allowed");
+    error->all(FLERR, Error::COMMAND, "Dihedral_coeff command when no dihedrals allowed");
+  char *newarg = utils::expand_type(FLERR, arg[0], Atom::DIHEDRAL, lmp);
+  if (newarg) arg[0] = newarg;
   force->dihedral->coeff(narg,arg);
+  delete[] newarg;
 }
 
 /* ---------------------------------------------------------------------- */
 
 void Input::dihedral_style()
 {
-  if (narg < 1) error->all(FLERR,"Illegal dihedral_style command");
+  if (narg < 1) utils::missing_cmd_args(FLERR, "dihedral_style", error);
   if (atom->avec->dihedrals_allow == 0)
-    error->all(FLERR,"Dihedral_style command when no dihedrals allowed");
+    error->all(FLERR, Error::COMMAND, "Dihedral_style command when no dihedrals allowed");
   force->create_dihedral(arg[0],1);
   if (force->dihedral) force->dihedral->settings(narg-1,&arg[1]);
 }
@@ -1552,18 +1541,18 @@ void Input::dihedral_style()
 
 void Input::dimension()
 {
-  if (narg != 1) error->all(FLERR,"Illegal dimension command");
+  if (narg != 1)
+    error->all(FLERR, Error::COMMAND, "Dimension command expects exactly one argument");
   if (domain->box_exist)
-    error->all(FLERR,"Dimension command after simulation box is defined");
-  domain->dimension = force->inumeric(FLERR,arg[0]);
+    error->all(FLERR,"Dimension command after simulation box is defined" + utils::errorurl(34));
+  domain->dimension = utils::inumeric(FLERR,arg[0],false,lmp);
   if (domain->dimension != 2 && domain->dimension != 3)
-    error->all(FLERR,"Illegal dimension command");
+    error->all(FLERR, "Invalid dimension argument: {}", arg[0]);
 
   // must reset default extra_dof of all computes
   // since some were created before dimension command is encountered
 
-  for (int i = 0; i < modify->ncompute; i++)
-    modify->compute[i]->reset_extra_dof();
+  for (const auto &c : modify->get_compute_list()) c->reset_extra_dof();
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1606,21 +1595,25 @@ void Input::group_command()
 void Input::improper_coeff()
 {
   if (domain->box_exist == 0)
-    error->all(FLERR,"Improper_coeff command before simulation box is defined");
-  if (force->improper == NULL)
-    error->all(FLERR,"Improper_coeff command before improper_style is defined");
+    error->all(FLERR, Error::COMMAND, "Improper_coeff command before simulation box is defined"
+               + utils::errorurl(33));
+  if (force->improper == nullptr)
+    error->all(FLERR, Error::COMMAND, "Improper_coeff command before improper_style is defined");
   if (atom->avec->impropers_allow == 0)
-    error->all(FLERR,"Improper_coeff command when no impropers allowed");
+    error->all(FLERR, Error::COMMAND, "Improper_coeff command when no impropers allowed");
+  char *newarg = utils::expand_type(FLERR, arg[0], Atom::IMPROPER, lmp);
+  if (newarg) arg[0] = newarg;
   force->improper->coeff(narg,arg);
+  delete[] newarg;
 }
 
 /* ---------------------------------------------------------------------- */
 
 void Input::improper_style()
 {
-  if (narg < 1) error->all(FLERR,"Illegal improper_style command");
+  if (narg < 1) utils::missing_cmd_args(FLERR, "improper_style", error);
   if (atom->avec->impropers_allow == 0)
-    error->all(FLERR,"Improper_style command when no impropers allowed");
+    error->all(FLERR, Error::COMMAND, "Improper_style command when no impropers allowed");
   force->create_improper(arg[0],1);
   if (force->improper) force->improper->settings(narg-1,&arg[1]);
 }
@@ -1629,8 +1622,8 @@ void Input::improper_style()
 
 void Input::kspace_modify()
 {
-  if (force->kspace == NULL)
-    error->all(FLERR,"KSpace style has not yet been set");
+  if (force->kspace == nullptr)
+    error->all(FLERR, Error::COMMAND, "Kspace_modify command before kspace_style is defined");
   force->kspace->modify_params(narg,arg);
 }
 
@@ -1640,6 +1633,16 @@ void Input::kspace_style()
 {
   force->create_kspace(arg[0],1);
   if (force->kspace) force->kspace->settings(narg-1,&arg[1]);
+}
+/* ---------------------------------------------------------------------- */
+
+void Input::labelmap()
+{
+  if (domain->box_exist == 0)
+    error->all(FLERR, Error::COMMAND, "Labelmap command before simulation box is defined"
+               + utils::errorurl(33));
+  if (!atom->labelmapflag) atom->add_label_map();
+  atom->lmap->modify_lmap(narg,arg);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1653,9 +1656,12 @@ void Input::lattice()
 
 void Input::mass()
 {
-  if (narg != 2) error->all(FLERR,"Illegal mass command");
+  if (narg != 2)
+    error->all(FLERR, Error::COMMAND, "Illegal mass command: expected 2 arguments but found {}",
+               narg);
   if (domain->box_exist == 0)
-    error->all(FLERR,"Mass command before simulation box is defined");
+    error->all(FLERR, Error::COMMAND, "Mass command before simulation box is defined"
+               + utils::errorurl(33));
   atom->set_mass(FLERR,narg,arg);
 }
 
@@ -1671,8 +1677,9 @@ void Input::min_modify()
 void Input::min_style()
 {
   if (domain->box_exist == 0)
-    error->all(FLERR,"Min_style command before simulation box is defined");
-  update->create_minimize(narg,arg);
+    error->all(FLERR, Error::COMMAND, "Min_style command before simulation box is defined"
+               + utils::errorurl(33));
+  update->create_minimize(narg,arg,1);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1700,29 +1707,27 @@ void Input::neighbor_command()
 
 void Input::newton()
 {
-  int newton_pair=1,newton_bond=1;
+  int newton_pair=1;
+  int newton_bond=1;
 
   if (narg == 1) {
-    if (strcmp(arg[0],"off") == 0) newton_pair = newton_bond = 0;
-    else if (strcmp(arg[0],"on") == 0) newton_pair = newton_bond = 1;
-    else error->all(FLERR,"Illegal newton command");
+    newton_pair = newton_bond = utils::logical(FLERR,arg[0],false,lmp);
   } else if (narg == 2) {
-    if (strcmp(arg[0],"off") == 0) newton_pair = 0;
-    else if (strcmp(arg[0],"on") == 0) newton_pair= 1;
-    else error->all(FLERR,"Illegal newton command");
-    if (strcmp(arg[1],"off") == 0) newton_bond = 0;
-    else if (strcmp(arg[1],"on") == 0) newton_bond = 1;
-    else error->all(FLERR,"Illegal newton command");
-  } else error->all(FLERR,"Illegal newton command");
+    newton_pair = utils::logical(FLERR,arg[0],false,lmp);
+    newton_bond = utils::logical(FLERR,arg[1],false,lmp);
+  } else error->all(FLERR, Error::COMMAND, "Illegal newton command");
 
   force->newton_pair = newton_pair;
 
   if (domain->box_exist && (newton_bond != force->newton_bond))
-    error->all(FLERR,"Newton bond change after simulation box is defined");
+    error->all(FLERR, Error::COMMAND, "Newton bond change after simulation box is defined"
+               + utils::errorurl(34));
   force->newton_bond = newton_bond;
 
   if (newton_pair || newton_bond) force->newton = 1;
   else force->newton = 0;
+
+  if (lmp->kokkos) lmp->kokkos->newton_check();
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1730,57 +1735,57 @@ void Input::newton()
 void Input::package()
 {
   if (domain->box_exist)
-    error->all(FLERR,"Package command after simulation box is defined");
-  if (narg < 1) error->all(FLERR,"Illegal package command");
+    error->all(FLERR, Error::COMMAND, "Package command after simulation box is defined"
+               + utils::errorurl(34));
+  if (narg < 1) utils::missing_cmd_args(FLERR, "package", error);
 
   // same checks for packages existing as in LAMMPS::post_create()
   // since can be invoked here by package command in input script
 
   if (strcmp(arg[0],"gpu") == 0) {
     if (!modify->check_package("GPU"))
-      error->all(FLERR,"Package gpu command without GPU package installed");
+      error->all(FLERR, Error::ARGZERO, "Package gpu command without GPU package installed");
 
-    char **fixarg = new char*[2+narg];
-    fixarg[0] = (char *) "package_gpu";
-    fixarg[1] = (char *) "all";
-    fixarg[2] = (char *) "GPU";
-    for (int i = 1; i < narg; i++) fixarg[i+2] = arg[i];
-    modify->add_fix(2+narg,fixarg);
-    delete [] fixarg;
+    std::string fixcmd = "package_gpu all GPU";
+    for (int i = 1; i < narg; i++) fixcmd += std::string(" ") + arg[i];
+    modify->add_fix(fixcmd);
 
   } else if (strcmp(arg[0],"kokkos") == 0) {
-    if (lmp->kokkos == NULL || lmp->kokkos->kokkos_exists == 0)
-      error->all(FLERR,
-                 "Package kokkos command without KOKKOS package enabled");
+    if (lmp->kokkos == nullptr || lmp->kokkos->kokkos_exists == 0)
+      error->all(FLERR, Error::ARGZERO, "Package kokkos command without KOKKOS package enabled");
     lmp->kokkos->accelerator(narg-1,&arg[1]);
 
   } else if (strcmp(arg[0],"omp") == 0) {
     if (!modify->check_package("OMP"))
-      error->all(FLERR,
-                 "Package omp command without USER-OMP package installed");
+      error->all(FLERR, Error::ARGZERO, "Package omp command without OPENMP package installed");
 
-    char **fixarg = new char*[2+narg];
-    fixarg[0] = (char *) "package_omp";
-    fixarg[1] = (char *) "all";
-    fixarg[2] = (char *) "OMP";
-    for (int i = 1; i < narg; i++) fixarg[i+2] = arg[i];
-    modify->add_fix(2+narg,fixarg);
-    delete [] fixarg;
+    // styles with OpenMP support keep a pointer to the existing fix package_omp,
+    // so it cannot be replaced while any of them is defined
+
+    auto *fixomp = modify->get_fix_by_id("package_omp");
+    if (fixomp) {
+      int dim = 0;
+      auto *styles = (const char *) fixomp->extract("styles_in_use", dim);
+      if (styles && styles[0])
+        error->all(FLERR, Error::ARGZERO,
+                   "Cannot change OPENMP package settings while styles with OpenMP support are "
+                   "defined: {}. Reset those styles first (e.g. with 'pair_style none') or use "
+                   "the package omp command before defining them", styles);
+    }
+
+    std::string fixcmd = "package_omp all OMP";
+    for (int i = 1; i < narg; i++) fixcmd += std::string(" ") + arg[i];
+    modify->add_fix(fixcmd);
 
  } else if (strcmp(arg[0],"intel") == 0) {
     if (!modify->check_package("INTEL"))
-      error->all(FLERR,
-                 "Package intel command without USER-INTEL package installed");
+      error->all(FLERR, Error::ARGZERO, "Package intel command without INTEL package installed");
 
-    char **fixarg = new char*[2+narg];
-    fixarg[0] = (char *) "package_intel";
-    fixarg[1] = (char *) "all";
-    fixarg[2] = (char *) "INTEL";
-    for (int i = 1; i < narg; i++) fixarg[i+2] = arg[i];
-    modify->add_fix(2+narg,fixarg);
-    delete [] fixarg;
+    std::string fixcmd = "package_intel all INTEL";
+    for (int i = 1; i < narg; i++) fixcmd += std::string(" ") + arg[i];
+    modify->add_fix(fixcmd);
 
-  } else error->all(FLERR,"Illegal package command");
+  } else error->all(FLERR, Error::ARGZERO, "Unknown package keyword: {}", arg[0]);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1788,18 +1793,44 @@ void Input::package()
 void Input::pair_coeff()
 {
   if (domain->box_exist == 0)
-    error->all(FLERR,"Pair_coeff command before simulation box is defined");
-  if (force->pair == NULL)
-    error->all(FLERR,"Pair_coeff command before pair_style is defined");
+    error->all(FLERR, Error::COMMAND, "Pair_coeff command before simulation box is defined"
+               + utils::errorurl(33));
+  if (force->pair == nullptr)
+    error->all(FLERR, Error::COMMAND, "Pair_coeff command without a pair style");
+  if (narg < 2) utils::missing_cmd_args(FLERR,"pair_coeff", error);
+  if (force->pair->one_coeff && ((strcmp(arg[0],"*") != 0) || (strcmp(arg[1],"*") != 0)))
+    error->all(FLERR, Error::COMMAND, "Pair_coeff must start with * * for pair style {}",
+               force->pair_style);
+
+  char *newarg0 = utils::expand_type(FLERR, arg[0], Atom::ATOM, lmp);
+  if (newarg0) arg[0] = newarg0;
+  char *newarg1 = utils::expand_type(FLERR, arg[1], Atom::ATOM, lmp);
+  if (newarg1) arg[1] = newarg1;
+
+  // if arg[1] < arg[0], and neither contain a wildcard, reorder
+
+  int itype,jtype;
+  if (utils::strmatch(arg[0], R"(^\d+$)") && utils::strmatch(arg[1],R"(^\d+$)")) {
+    itype = utils::inumeric(FLERR,arg[0],false,lmp);
+    jtype = utils::inumeric(FLERR,arg[1],false,lmp);
+    if (jtype < itype) {
+      char *str = arg[0];
+      arg[0] = arg[1];
+      arg[1] = str;
+    }
+  }
+
   force->pair->coeff(narg,arg);
+  delete[] newarg0;
+  delete[] newarg1;
 }
 
 /* ---------------------------------------------------------------------- */
 
 void Input::pair_modify()
 {
-  if (force->pair == NULL)
-    error->all(FLERR,"Pair_modify command before pair_style is defined");
+  if (force->pair == nullptr)
+    error->all(FLERR, Error::COMMAND, "Pair_modify command before pair_style is defined");
   force->pair->modify_params(narg,arg);
 }
 
@@ -1810,20 +1841,17 @@ void Input::pair_modify()
 
 void Input::pair_style()
 {
-  if (narg < 1) error->all(FLERR,"Illegal pair_style command");
+  if (narg < 1) utils::missing_cmd_args(FLERR, "pair_style", error);
   if (force->pair) {
+    std::string style = arg[0];
     int match = 0;
-    if (strcmp(arg[0],force->pair_style) == 0) match = 1;
+    if (style == force->pair_style) match = 1;
     if (!match && lmp->suffix_enable) {
-      char estyle[256];
-      if (lmp->suffix) {
-        snprintf(estyle,256,"%s/%s",arg[0],lmp->suffix);
-        if (strcmp(estyle,force->pair_style) == 0) match = 1;
-      }
-      if (lmp->suffix2) {
-        snprintf(estyle,256,"%s/%s",arg[0],lmp->suffix2);
-        if (strcmp(estyle,force->pair_style) == 0) match = 1;
-      }
+      if (lmp->suffix)
+        if (style + "/" + lmp->suffix == force->pair_style) match = 1;
+
+      if (lmp->suffix2)
+        if (style + "/" + lmp->suffix2 == force->pair_style) match = 1;
     }
     if (match) {
       force->pair->settings(narg-1,&arg[1]);
@@ -1839,8 +1867,8 @@ void Input::pair_style()
 
 void Input::pair_write()
 {
-  if (force->pair == NULL)
-    error->all(FLERR,"Pair_write command before pair_style is defined");
+  if (force->pair == nullptr)
+    error->all(FLERR, Error::COMMAND, "Pair_write command before pair_style is defined");
   force->pair->write_file(narg,arg);
 }
 
@@ -1849,7 +1877,8 @@ void Input::pair_write()
 void Input::processors()
 {
   if (domain->box_exist)
-    error->all(FLERR,"Processors command after simulation box is defined");
+    error->all(FLERR, Error::COMMAND, "Processors command after simulation box is defined"
+               + utils::errorurl(34));
   comm->set_processors(narg,arg);
 }
 
@@ -1879,7 +1908,8 @@ void Input::restart()
 void Input::run_style()
 {
   if (domain->box_exist == 0)
-    error->all(FLERR,"Run_style command before simulation box is defined");
+    error->all(FLERR, Error::COMMAND, "Run_style command before simulation box is defined"
+               + utils::errorurl(33));
   update->create_integrate(narg,arg,1);
 }
 
@@ -1894,6 +1924,7 @@ void Input::special_bonds()
   double lj3 = force->special_lj[3];
   double coul2 = force->special_coul[2];
   double coul3 = force->special_coul[3];
+  int onefive = force->special_onefive;
   int angle = force->special_angle;
   int dihedral = force->special_dihedral;
 
@@ -1901,9 +1932,10 @@ void Input::special_bonds()
 
   // if simulation box defined and saved values changed, redo special list
 
-  if (domain->box_exist && atom->molecular == 1) {
+  if (domain->box_exist && atom->molecular == Atom::MOLECULAR) {
     if (lj2 != force->special_lj[2] || lj3 != force->special_lj[3] ||
         coul2 != force->special_coul[2] || coul3 != force->special_coul[3] ||
+        onefive != force->special_onefive ||
         angle != force->special_angle ||
         dihedral != force->special_dihedral) {
       Special special(lmp);
@@ -1916,29 +1948,30 @@ void Input::special_bonds()
 
 void Input::suffix()
 {
-  if (narg < 1) error->all(FLERR,"Illegal suffix command");
+  if (narg < 1) utils::missing_cmd_args(FLERR,"suffix", error);
 
-  if (strcmp(arg[0],"off") == 0) lmp->suffix_enable = 0;
-  else if (strcmp(arg[0],"on") == 0) lmp->suffix_enable = 1;
-  else {
+  const std::string firstarg = arg[0];
+
+  if ((firstarg == "off") || (firstarg == "no") || (firstarg == "false")) {
+    lmp->suffix_enable = 0;
+  } else if ((firstarg == "on") || (firstarg == "yes") || (firstarg == "true")) {
+    lmp->suffix_enable = 1;
+    if (!lmp->suffix)
+      error->all(FLERR, Error::ARGZERO, "May only enable suffixes after defining one");
+  } else {
     lmp->suffix_enable = 1;
 
-    delete [] lmp->suffix;
-    delete [] lmp->suffix2;
+    delete[] lmp->suffix;
+    delete[] lmp->suffix2;
+    lmp->suffix = lmp->suffix2 = nullptr;
 
-    if (strcmp(arg[0],"hybrid") == 0) {
-      if (narg != 3) error->all(FLERR,"Illegal suffix command");
-      int n = strlen(arg[1]) + 1;
-      lmp->suffix = new char[n];
-      strcpy(lmp->suffix,arg[1]);
-      n = strlen(arg[2]) + 1;
-      lmp->suffix2 = new char[n];
-      strcpy(lmp->suffix2,arg[2]);
+    if (firstarg == "hybrid") {
+      if (narg != 3) error->all(FLERR,"Illegal suffix hybrid command");
+      lmp->suffix = utils::strdup(arg[1]);
+      lmp->suffix2 = utils::strdup(arg[2]);
     } else {
       if (narg != 1) error->all(FLERR,"Illegal suffix command");
-      int n = strlen(arg[0]) + 1;
-      lmp->suffix = new char[n];
-      strcpy(lmp->suffix,arg[0]);
+      lmp->suffix = utils::strdup(arg[0]);
     }
   }
 }
@@ -1961,7 +1994,9 @@ void Input::thermo_modify()
 
 void Input::thermo_style()
 {
+  int nline = *output->thermo->get_line();
   output->create_thermo(narg,arg);
+  output->thermo->set_line(nline);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1975,15 +2010,36 @@ void Input::timer_command()
 
 void Input::timestep()
 {
-  if (narg != 1) error->all(FLERR,"Illegal timestep command");
-  update->dt = force->numeric(FLERR,arg[0]);
+  if (narg != 1) error->all(FLERR, Error::COMMAND, "Timestep command expects exactly one argument");
+
+  update->update_time();
+  update->dt = utils::numeric(FLERR,arg[0],false,lmp);
+  update->dt_default = 0;
+
+  // timestep command can be invoked between runs or by run every
+  // calls to other classes that need to know timestep size changed
+  // similar logic is in FixDtReset::end_of_step()
+  // only need to do this if a run has already occurred
+
+  if (update->first_update == 0) return;
+
+  int respaflag = 0;
+  if (utils::strmatch(update->integrate_style, "^respa")) respaflag = 1;
+  if (respaflag) update->integrate->reset_dt();
+
+  if (force->pair) force->pair->reset_dt();
+  for (const auto &ifix : modify->get_fix_list()) ifix->reset_dt();
+  output->reset_dt();
 }
 
 /* ---------------------------------------------------------------------- */
 
 void Input::uncompute()
 {
-  if (narg != 1) error->all(FLERR,"Illegal uncompute command");
+  if (narg != 1)
+    error->all(FLERR, Error::COMMAND, "Uncompute command expects exactly one argument");
+  if (!modify->get_compute_by_id(arg[0]))
+    error->all(FLERR, Error::ARGZERO, "Could not find compute ID {} to delete", arg[0]);
   modify->delete_compute(arg[0]);
 }
 
@@ -1991,7 +2047,7 @@ void Input::uncompute()
 
 void Input::undump()
 {
-  if (narg != 1) error->all(FLERR,"Illegal undump command");
+  if (narg != 1) error->all(FLERR, Error::COMMAND, "Undump command expects exactly one argument");
   output->delete_dump(arg[0]);
 }
 
@@ -1999,7 +2055,9 @@ void Input::undump()
 
 void Input::unfix()
 {
-  if (narg != 1) error->all(FLERR,"Illegal unfix command");
+  if (narg != 1) error->all(FLERR, Error::COMMAND, "Unfix command expects exactly one argument");
+  if (!modify->get_fix_by_id(arg[0]))
+    error->all(FLERR, Error::ARGZERO, "Could not find fix ID {} to delete", arg[0]);
   modify->delete_fix(arg[0]);
 }
 
@@ -2007,8 +2065,26 @@ void Input::unfix()
 
 void Input::units()
 {
-  if (narg != 1) error->all(FLERR,"Illegal units command");
+  if (narg != 1) error->all(FLERR,"Illegal units command: expected 1 argument but found {}", narg);
   if (domain->box_exist)
-    error->all(FLERR,"Units command after simulation box is defined");
+    error->all(FLERR, Error::COMMAND, "Units command after simulation box is defined"
+               + utils::errorurl(34));
   update->set_units(arg[0]);
+}
+
+/* ---------------------------------------------------------------------- */
+/* ----------------------------------------------------------------------
+   function for meta commands
+------------------------------------------------------------------------- */
+/* ---------------------------------------------------------------------- */
+
+int Input::meta(const std::string &prefix)
+{
+  auto mycmd = fmt::format("{}_{}", utils::uppercase(prefix), utils::uppercase(arg[0]));
+  if (CommandCreator command_creator = command_styles().find(mycmd)) {
+    // command() raises errors, which would step over a delete of a raw pointer
+    std::unique_ptr<Command> cmd(command_creator(lmp));
+    cmd->command(narg-1,arg+1);
+    return 1;
+  } else return 0;
 }

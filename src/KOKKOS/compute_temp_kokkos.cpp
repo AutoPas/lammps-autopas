@@ -1,7 +1,8 @@
+// clang-format off
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
-   http://lammps.sandia.gov, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   https://www.lammps.org/, Sandia National Laboratories
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -12,16 +13,13 @@
 ------------------------------------------------------------------------- */
 
 #include "compute_temp_kokkos.h"
-#include <mpi.h>
-#include <cstring>
+
 #include "atom_kokkos.h"
-#include "update.h"
-#include "force.h"
-#include "domain.h"
-#include "comm.h"
-#include "group.h"
-#include "error.h"
 #include "atom_masks.h"
+#include "comm.h"
+#include "error.h"
+#include "force.h"
+#include "update.h"
 
 using namespace LAMMPS_NS;
 
@@ -31,6 +29,7 @@ template<class DeviceType>
 ComputeTempKokkos<DeviceType>::ComputeTempKokkos(LAMMPS *lmp, int narg, char **arg) :
   ComputeTemp(lmp, narg, arg)
 {
+  kokkosable = 1;
   atomKK = (AtomKokkos *) atom;
   execution_space = ExecutionSpaceFromDevice<DeviceType>::space;
 
@@ -80,15 +79,16 @@ double ComputeTempKokkos<DeviceType>::compute_scalar()
 
 template<class DeviceType>
 template<int RMASS>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 void ComputeTempKokkos<DeviceType>::operator()(TagComputeTempScalar<RMASS>, const int &i, CTEMP& t_kk) const {
   if (RMASS) {
     if (mask[i] & groupbit)
-      t_kk.t0 += (v(i,0)*v(i,0) + v(i,1)*v(i,1) + v(i,2)*v(i,2)) * rmass[i];
+      t_kk.t0 += static_cast<double>((v(i,0)*v(i,0) + v(i,1)*v(i,1) + v(i,2)*v(i,2)) * rmass[i]);
   } else {
     if (mask[i] & groupbit)
-      t_kk.t0 += (v(i,0)*v(i,0) + v(i,1)*v(i,1) + v(i,2)*v(i,2)) *
-        mass[type[i]];
+      t_kk.t0 += static_cast<double>((v(i,0)*v(i,0) + v(i,1)*v(i,1) + v(i,2)*v(i,2)) *
+        mass[type[i]]);
   }
 }
 
@@ -98,6 +98,7 @@ template<class DeviceType>
 void ComputeTempKokkos<DeviceType>::compute_vector()
 {
   atomKK->sync(execution_space,datamask_read);
+  atomKK->k_mass.sync<DeviceType>();
 
   int i;
 
@@ -136,25 +137,25 @@ void ComputeTempKokkos<DeviceType>::compute_vector()
 
 template<class DeviceType>
 template<int RMASS>
+// NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
 void ComputeTempKokkos<DeviceType>::operator()(TagComputeTempVector<RMASS>, const int &i, CTEMP& t_kk) const {
   if (mask[i] & groupbit) {
-    F_FLOAT massone = 0.0;
+    KK_FLOAT massone = 0.0;
     if (RMASS) massone = rmass[i];
     else massone = mass[type[i]];
-    t_kk.t0 += massone * v(i,0)*v(i,0);
-    t_kk.t1 += massone * v(i,1)*v(i,1);
-    t_kk.t2 += massone * v(i,2)*v(i,2);
-    t_kk.t3 += massone * v(i,0)*v(i,1);
-    t_kk.t4 += massone * v(i,0)*v(i,2);
-    t_kk.t5 += massone * v(i,1)*v(i,2);
+    t_kk.t0 += static_cast<double>(massone * v(i,0)*v(i,0));
+    t_kk.t1 += static_cast<double>(massone * v(i,1)*v(i,1));
+    t_kk.t2 += static_cast<double>(massone * v(i,2)*v(i,2));
+    t_kk.t3 += static_cast<double>(massone * v(i,0)*v(i,1));
+    t_kk.t4 += static_cast<double>(massone * v(i,0)*v(i,2));
+    t_kk.t5 += static_cast<double>(massone * v(i,1)*v(i,2));
   }
 }
 
 namespace LAMMPS_NS {
 template class ComputeTempKokkos<LMPDeviceType>;
-#ifdef KOKKOS_ENABLE_CUDA
+#ifdef LMP_KOKKOS_GPU
 template class ComputeTempKokkos<LMPHostType>;
 #endif
 }
-
