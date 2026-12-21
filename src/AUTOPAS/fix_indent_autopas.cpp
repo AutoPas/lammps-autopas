@@ -16,7 +16,7 @@ using namespace LAMMPS_NS;
 using namespace FixConst;
 
 enum {
-  NONE, SPHERE, CYLINDER, PLANE
+  NONE, SPHERE, CYLINDER, PLANE, CONE
 };
 enum {
   INSIDE, OUTSIDE
@@ -53,7 +53,7 @@ void FixIndentAutoPas::post_force(int vflag) {
     else radius = rvalue;
 
 
-#pragma omp parallel default(none) shared(ctr, radius) reduction(-:indenter[:3])
+#pragma omp parallel default(none) shared(ctr, radius) reduction(-:indenter[:4])
     for (auto iter = lmp->autopas->iterate<autopas::IteratorBehavior::owned>(); iter.isValid(); ++iter) {
       auto &x = iter->getR();
       auto &f = iter->getF();
@@ -63,7 +63,7 @@ void FixIndentAutoPas::post_force(int vflag) {
         delx = x[0] - ctr[0];
         dely = x[1] - ctr[1];
         delz = x[2] - ctr[2];
-        domain->minimum_image(delx, dely, delz);
+        domain->minimum_image(FLERR, delx, dely, delz);
         r = sqrt(delx * delx + dely * dely + delz * delz);
         if (side == OUTSIDE) {
           dr = r - radius;
@@ -119,7 +119,7 @@ void FixIndentAutoPas::post_force(int vflag) {
     else radius = rvalue;
 
 
-#pragma omp parallel default(none) shared(ctr, radius) reduction(-:indenter[:3])
+#pragma omp parallel default(none) shared(ctr, radius) reduction(-:indenter[:4])
     for (auto iter = lmp->autopas->iterate<autopas::IteratorBehavior::owned>(); iter.isValid(); ++iter) {
       auto &x = iter->getR();
       auto &f = iter->getF();
@@ -139,7 +139,7 @@ void FixIndentAutoPas::post_force(int vflag) {
           dely = x[1] - ctr[1];
           delz = 0;
         }
-        domain->minimum_image(delx, dely, delz);
+        domain->minimum_image(FLERR, delx, dely, delz);
         r = sqrt(delx * delx + dely * dely + delz * delz);
         if (side == OUTSIDE) {
           dr = r - radius;
@@ -160,6 +160,11 @@ void FixIndentAutoPas::post_force(int vflag) {
       }
     }
 
+    // conical indenter: not implemented for AutoPas
+
+  } else if (istyle == CONE) {
+    error->all(FLERR, "Fix indent/autopas does not support cone indenters");
+
     // planar indenter
 
   } else {
@@ -170,7 +175,7 @@ void FixIndentAutoPas::post_force(int vflag) {
     if (pstr) plane = input->variable->compute_equal(pvar);
     else plane = pvalue;
 
-#pragma omp parallel default(none) shared(plane) reduction(-:indenter[:3])
+#pragma omp parallel default(none) shared(plane) reduction(-:indenter[:4])
     for (auto iter = lmp->autopas->iterate<autopas::IteratorBehavior::owned>(); iter.isValid(); ++iter) {
       auto &x = iter->getR();
       auto &f = iter->getF();

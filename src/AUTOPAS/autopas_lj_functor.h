@@ -126,8 +126,8 @@ namespace LAMMPS_NS {
                     shift6 = _PPLibrary->getMixingShift6(i.getTypeId(), j.getTypeId());
                 }
             }
-            auto dr = utils::ArrayMath::sub(i.getR(), j.getR());
-            double dr2 = utils::ArrayMath::dot(dr, dr);
+            auto dr = autopas::utils::ArrayMath::sub(i.getR(), j.getR());
+            double dr2 = autopas::utils::ArrayMath::dot(dr, dr);
 
             if (dr2 > _cutoffsquare) {
                 return;
@@ -139,7 +139,7 @@ namespace LAMMPS_NS {
             double lj12 = lj6 * lj6;
             double lj12m6 = lj12 - lj6;
             double fac = epsilon24 * (lj12 + lj12m6) * invdr2;
-            auto f = utils::ArrayMath::mulScalar(dr, fac);
+            auto f = autopas::utils::ArrayMath::mulScalar(dr, fac);
             i.addF(f);
             if (newton3) {
                 // only if we use newton 3 here, we want to
@@ -148,23 +148,23 @@ namespace LAMMPS_NS {
             if (calculateGlobals) {
                 std::array<double, 6> dr_virial = {dr[0], dr[1], dr[2], dr[0], dr[0], dr[1]};
                 std::array<double, 6> f_virial = {f[0], f[1], f[2], f[1], f[2], f[2]};
-                auto virial = utils::ArrayMath::mul(dr_virial, f_virial);
+                auto virial = autopas::utils::ArrayMath::mul(dr_virial, f_virial);
                 double upot = epsilon24 * lj12m6 + shift6;
 
                 const int threadnum = autopas_get_thread_num();
                 // for non-newton3 the division is in the post-processing step.
                 if (newton3) {
                     upot *= 0.5;
-                    virial = utils::ArrayMath::mulScalar(virial, (double)0.5);
+                    virial = autopas::utils::ArrayMath::mulScalar(virial, (double)0.5);
                 }
                 if (i.isOwned()) {
                     _aosThreadData[threadnum].upotSum += upot;
-                    _aosThreadData[threadnum].virialSum = utils::ArrayMath::add(_aosThreadData[threadnum].virialSum, virial);
+                    _aosThreadData[threadnum].virialSum = autopas::utils::ArrayMath::add(_aosThreadData[threadnum].virialSum, virial);
                 }
                 // for non-newton3 the second particle will be considered in a separate calculation
                 if (newton3 and j.isOwned()) {
                     _aosThreadData[threadnum].upotSum += upot;
-                    _aosThreadData[threadnum].virialSum = utils::ArrayMath::add(_aosThreadData[threadnum].virialSum, virial);
+                    _aosThreadData[threadnum].virialSum = autopas::utils::ArrayMath::add(_aosThreadData[threadnum].virialSum, virial);
                 }
             }
         }
@@ -625,19 +625,19 @@ namespace LAMMPS_NS {
         void endTraversal(bool newton3) final {
             using namespace autopas;
             if (_postProcessed) {
-                throw utils::ExceptionHandler::AutoPasException(
+                throw autopas::utils::ExceptionHandler::AutoPasException(
                         "Already postprocessed, endTraversal(bool newton3) was called twice without calling initTraversal().");
             }
             if (calculateGlobals) {
                 for (size_t i = 0; i < _aosThreadData.size(); ++i) {
                     _upotSum += _aosThreadData[i].upotSum;
-                    _virialSum = utils::ArrayMath::add(_virialSum, _aosThreadData[i].virialSum);
+                    _virialSum = autopas::utils::ArrayMath::add(_virialSum, _aosThreadData[i].virialSum);
                 }
                 if (not newton3) {
                     // if the newton3 optimization is disabled we have added every energy contribution twice, so we divide by 2
                     // here.
                     _upotSum *= 0.5;
-                    _virialSum = utils::ArrayMath::mulScalar(_virialSum, 0.5);
+                    _virialSum = autopas::utils::ArrayMath::mulScalar(_virialSum, 0.5);
                 }
                 // we have always calculated 6*upot, so we divide by 6 here!
                 _upotSum /= 6.;
@@ -652,12 +652,12 @@ namespace LAMMPS_NS {
         double getUpot() {
             using namespace autopas;
             if (not calculateGlobals) {
-                throw utils::ExceptionHandler::AutoPasException(
+                throw autopas::utils::ExceptionHandler::AutoPasException(
                         "Trying to get upot even though calculateGlobals is false. If you want this functor to calculate global "
                         "values, please specify calculateGlobals to be true.");
             }
             if (not _postProcessed) {
-                throw utils::ExceptionHandler::AutoPasException("Cannot get upot, because endTraversal was not called.");
+                throw autopas::utils::ExceptionHandler::AutoPasException("Cannot get upot, because endTraversal was not called.");
             }
             return _upotSum;
         }
@@ -669,12 +669,12 @@ namespace LAMMPS_NS {
         std::array<double, 6>* getVirial() {
             using namespace autopas;
             if (not calculateGlobals) {
-                throw utils::ExceptionHandler::AutoPasException(
+                throw autopas::utils::ExceptionHandler::AutoPasException(
                         "Trying to get virial even though calculateGlobals is false. If you want this functor to calculate global "
                         "values, please specify calculateGlobals to be true.");
             }
             if (not _postProcessed) {
-                throw utils::ExceptionHandler::AutoPasException("Cannot get virial, because endTraversal was not called.");
+                throw autopas::utils::ExceptionHandler::AutoPasException("Cannot get virial, because endTraversal was not called.");
             }
             return &_virialSum;
         }

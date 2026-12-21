@@ -44,10 +44,6 @@ public:
       int sendnum,
       const int* sendlist,
       const std::vector<std::array<double, 3>>& force_buf, int firstrecv);
-
-protected:
-  int *mask{};
-
 };
 }
 

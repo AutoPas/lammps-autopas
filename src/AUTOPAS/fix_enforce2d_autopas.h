@@ -15,6 +15,7 @@ class FixEnforce2DAutoPas : public FixEnforce2D {
 public:
   using FixEnforce2D::FixEnforce2D;
 
+  void init() override;
   void post_force(int) override;
 };
 

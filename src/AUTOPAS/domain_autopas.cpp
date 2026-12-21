@@ -13,7 +13,6 @@
 #include "modify.h"
 #include "molecule.h"
 #include "output.h"
-#include "style_region.h"
 #include "thermo.h"
 #include "universe.h"
 #include "update.h"

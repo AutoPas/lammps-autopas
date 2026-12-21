@@ -37,7 +37,7 @@ public:
 
   void end_of_step() override;
 
-  double thermo_energy() override;
+  double energy_global() override;
 
   void post_run() override;
 

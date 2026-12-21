@@ -136,7 +136,7 @@ void ModifyAutoPas::end_of_step() {
    compute_scalar() is fix call to return energy
 ------------------------------------------------------------------------- */
 
-double ModifyAutoPas::thermo_energy() {
+double ModifyAutoPas::energy_global() {
   throw "Not implemented";
   return 0;
 }

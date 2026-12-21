@@ -24,11 +24,7 @@ void FixSetForceAutoPas::post_force(int vflag) {
 
   // update region if necessary
 
-  Region *region = nullptr;
-  if (iregion >= 0) {
-    region = domain->regions[iregion];
-    region->prematch();
-  }
+  if (region) region->prematch();
 
   // reallocate sforce array if necessary
 
@@ -42,7 +38,7 @@ void FixSetForceAutoPas::post_force(int vflag) {
   force_flag = 0;
 
   if (varflag == CONSTANT) {
-#pragma omp parallel default(none) shared(region) reduction(+:foriginal[:3])
+#pragma omp parallel default(none) reduction(+:foriginal[:3])
     for (auto iter = lmp->autopas->iterate<autopas::IteratorBehavior::owned>(); iter.isValid(); ++iter) {
       auto &x = iter->getR();
       auto &f = iter->getF();
@@ -78,7 +74,7 @@ void FixSetForceAutoPas::post_force(int vflag) {
 
     modify->addstep_compute(update->ntimestep + 1);
 
-#pragma omp parallel default(none) shared(region) reduction(+:foriginal[:3])
+#pragma omp parallel default(none) reduction(+:foriginal[:3])
     for (auto iter = lmp->autopas->iterate<autopas::IteratorBehavior::owned>(); iter.isValid(); ++iter) {
       auto &x = iter->getR();
       auto &f = iter->getF();
@@ -107,13 +103,9 @@ void FixSetForceAutoPas::post_force_respa(int vflag, int ilevel, int iloop) {
 
   if (ilevel == ilevel_respa) post_force(vflag);
   else {
-    Region *region = nullptr;
-    if (iregion >= 0) {
-      region = domain->regions[iregion];
-      region->prematch();
-    }
+    if (region) region->prematch();
 
-#pragma omp parallel default(none) shared(region)
+#pragma omp parallel default(none)
     for (auto iter = lmp->autopas->iterate<autopas::IteratorBehavior::owned>(); iter.isValid(); ++iter) {
       auto &x = iter->getR();
       auto &f = iter->getF();

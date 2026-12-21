@@ -23,18 +23,13 @@ void FixAddForceAutoPas::post_force(int vflag) {
 
   if (update->ntimestep % nevery) return;
 
-  // energy and virial setup
+  // virial setup
 
-  if (vflag) v_setup(vflag);
-  else evflag = 0;
+  v_init(vflag);
 
   // update region if necessary
 
-  Region *region = NULL;
-  if (iregion >= 0) {
-    region = domain->regions[iregion];
-    region->prematch();
-  }
+  if (region) region->prematch();
 
   // reallocate sforce array if necessary
 
@@ -54,7 +49,7 @@ void FixAddForceAutoPas::post_force(int vflag) {
   // potential energy = - x dot f in unwrapped coords
 
   if (varflag == CONSTANT) {
-#pragma omp parallel default(none) shared(region) reduction(+:foriginal[:4])
+#pragma omp parallel default(none) reduction(+:foriginal[:4])
     for (auto iter = lmp->autopas->iterate<autopas::IteratorBehavior::owned>(); iter.isValid(); ++iter) {
       auto &x = iter->getR();
       auto &f = iter->getF();
@@ -106,7 +101,7 @@ void FixAddForceAutoPas::post_force(int vflag) {
 
     modify->addstep_compute(update->ntimestep + 1);
 
-#pragma omp parallel default(none) shared(region) reduction(+:foriginal[:3])
+#pragma omp parallel default(none) reduction(+:foriginal[:4])
     for (auto iter = lmp->autopas->iterate<autopas::IteratorBehavior::owned>(); iter.isValid(); ++iter) {
       auto &x = iter->getR();
       auto &f = iter->getF();

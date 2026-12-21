@@ -13,17 +13,18 @@ using namespace LAMMPS_NS;
 
 AtomVecAtomicAutopas::AtomVecAtomicAutopas(LAMMPS_NS::LAMMPS *lmp)
     : AtomVecAutopas(lmp) {
-  molecular = 0;
-  mass_type = 1;
+  molecular = Atom::ATOMIC;
+  mass_type = PER_TYPE;
 
-  comm_x_only = comm_f_only = 1;
-  size_forward = 3;
-  size_reverse = 3;
-  size_border = 6;
-  size_velocity = 3;
-  size_data_atom = 5;
-  size_data_vel = 4;
-  xcol_data = 3;
+  // strings with peratom variables to include in each AtomVec method
+  // strings cannot contain fields in corresponding AtomVec default strings
+  // order of fields in a string does not matter
+  // except: fields_data_atom & fields_data_vel must match data file
+
+  fields_data_atom = {"id", "type", "x"};
+  fields_data_vel = {"id", "v"};
+
+  setup_fields();
 }
 
 void AtomVecAtomicAutopas::grow(int n) {
@@ -47,11 +48,6 @@ void AtomVecAtomicAutopas::grow(int n) {
   if (atom->nextra_grow)
     for (int iextra = 0; iextra < atom->nextra_grow; iextra++)
       modify->fix[atom->extra_grow[iextra]]->grow_arrays(nmax);
-}
-
-void AtomVecAtomicAutopas::grow_reset() {
-  // This is only called from special.cpp line 718
-  throw "Not implemented";
 }
 
 
@@ -420,16 +416,16 @@ void AtomVecAtomicAutopas::create_atom(int itype, double *coord) {
 
 void
 AtomVecAtomicAutopas::data_atom(double *coord, imageint imagetmp,
-                                char **values) {
+                                const std::vector<std::string> &values,
+                                std::string &extract) {
   // Probably only used on startup / from commands -> use original arrays
 
   int nlocal = atom->nlocal;
   if (nlocal == nmax) grow(0);
 
   tag[nlocal] = utils::tnumeric(FLERR, values[0], true, lmp);
-  type[nlocal] = utils::inumeric(FLERR, values[1], true, lmp);
-  if (type[nlocal] <= 0 || type[nlocal] > atom->ntypes)
-    error->one(FLERR, "Invalid atom type in Atoms section of data file");
+  // the caller, Atom::data_atoms(), converts and checks the type (number or type label)
+  extract = values[1];
 
   x[nlocal][0] = coord[0];
   x[nlocal][1] = coord[1];
@@ -474,8 +470,8 @@ AtomVecAtomicAutopas::write_data(FILE *fp, int n, double **buf) {
             (int) ubuf(buf[i][7]).i);
 }
 
-bigint AtomVecAtomicAutopas::memory_usage() {
-  bigint bytes = 0;
+double AtomVecAtomicAutopas::memory_usage() {
+  double bytes = 0;
 
   if (atom->memcheck("tag")) bytes += memory->usage(tag, nmax);
   if (atom->memcheck("type")) bytes += memory->usage(type, nmax);

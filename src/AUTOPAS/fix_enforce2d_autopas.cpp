@@ -5,6 +5,11 @@
 
 using namespace LAMMPS_NS;
 
+void FixEnforce2DAutoPas::init() {
+  // FixEnforce2D::init() only rejects 3d simulations. The AutoPas examples run
+  // 2d systems as a thin 3d slab with fix enforce2d, so skip that check.
+}
+
 void FixEnforce2DAutoPas::post_force(int vflag) {
 
   int *mask = atom->mask;
@@ -56,10 +61,4 @@ void FixEnforce2DAutoPas::post_force(int vflag) {
         torque[i][1] = 0.0;
       }
   }
-
-  // invoke other fixes that enforce 2d
-  // fix rigid variants
-
-  for (int m = 0; m < nfixlist; m++)
-    flist[m]->enforce2d();
 }

@@ -25,17 +25,13 @@ void FixAveForceAutoPas::post_force(int /*vflag*/) {
 
   // update region if necessary
 
-  Region *region = nullptr;
-  if (iregion >= 0) {
-    region = domain->regions[iregion];
-    region->prematch();
-  }
+  if (region) region->prematch();
 
   // sum forces on participating atoms
   double foriginal[4];
   foriginal[0] = foriginal[1] = foriginal[2] = foriginal[3] = 0.0;
 
-#pragma omp parallel default(none) shared(region) reduction(+:foriginal[:4])
+#pragma omp parallel default(none) reduction(+:foriginal[:4])
   for (auto iter = lmp->autopas->iterate<autopas::IteratorBehavior::owned>(); iter.isValid(); ++iter) {
     auto &x = iter->getR();
     auto &f = iter->getF();
@@ -74,7 +70,7 @@ void FixAveForceAutoPas::post_force(int /*vflag*/) {
   // set force of all participating atoms to same value
   // only for active dimensions
 
-#pragma omp parallel default(none) shared(region, fave)
+#pragma omp parallel default(none) shared(fave)
   for (auto iter = lmp->autopas->iterate<autopas::IteratorBehavior::owned>(); iter.isValid(); ++iter) {
     auto &x = iter->getR();
     auto &f = iter->getF();
@@ -98,16 +94,12 @@ FixAveForceAutoPas::post_force_respa(int vflag, int ilevel, int /*iloop*/) {
 
   if (ilevel == ilevel_respa) post_force(vflag);
   else {
-    Region *region = nullptr;
-    if (iregion >= 0) {
-      region = domain->regions[iregion];
-      region->prematch();
-    }
+    if (region) region->prematch();
 
     double foriginal[4];
     foriginal[0] = foriginal[1] = foriginal[2] = foriginal[3] = 0.0;
 
-#pragma omp parallel default(none) shared(region) reduction(+:foriginal[:4])
+#pragma omp parallel default(none) reduction(+:foriginal[:4])
     for (auto iter = lmp->autopas->iterate<autopas::IteratorBehavior::owned>(); iter.isValid(); ++iter) {
       auto &x = iter->getR();
       auto &f = iter->getF();
@@ -131,7 +123,7 @@ FixAveForceAutoPas::post_force_respa(int vflag, int ilevel, int /*iloop*/) {
     fave[1] = foriginal_all[1] / ncount;
     fave[2] = foriginal_all[2] / ncount;
 
-#pragma omp parallel default(none) shared(region, fave)
+#pragma omp parallel default(none) shared(fave)
     for (auto iter = lmp->autopas->iterate<autopas::IteratorBehavior::owned>(); iter.isValid(); ++iter) {
       auto &x = iter->getR();
       auto &f = iter->getF();

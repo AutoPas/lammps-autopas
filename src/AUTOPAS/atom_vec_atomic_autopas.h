@@ -18,8 +18,6 @@ public:
 
   void grow(int i) override;
 
-  void grow_reset() override;
-
   void copy(int, int, int) override;
 
   int pack_border(int, int *, double *, int, int *) override;
@@ -42,13 +40,13 @@ public:
 
   void create_atom(int, double *) override;
 
-  void data_atom(double *, imageint, char **) override;
+  void data_atom(double *, imageint, const std::vector<std::string> &, std::string &) override;
 
   void pack_data(double **) override;
 
   void write_data(FILE *, int, double **) override;
 
-  bigint memory_usage() override;
+  double memory_usage() override;
 
   /*
    * AutoPas variants
@@ -64,12 +62,6 @@ public:
   int pack_border_vel_autopas(const std::vector<AutoPasLMP::ParticleType *> &,
                               double *,
                               int, const int *) override;
-
-protected:
-  tagint *tag;
-  int *type;
-  imageint *image;
-  double **x, **v;//,**f;
 };
 }
 
