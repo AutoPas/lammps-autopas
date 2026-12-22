@@ -359,15 +359,11 @@ AutoPasLMP::ParticleType *AutoPasLMP::particle_by_index(int idx) {
   }
 }
 
-bool AutoPasLMP::update_autopas() {
+void AutoPasLMP::update_autopas() {
   auto invalidParticles = _autopas->updateContainer();
-  if (!invalidParticles.empty()) {
-    _leavingParticles = std::move(invalidParticles);
-    _index_structure_valid = false;
-    return true;
-  }
 
-  return false;
+  _leavingParticles = std::move(invalidParticles);
+  _index_structure_valid = false;
 }
 
 void AutoPasLMP::move_into() {

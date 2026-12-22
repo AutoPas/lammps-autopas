@@ -168,7 +168,9 @@ void LAMMPS_NS::NeighborAutoPas::build(int topoflag) {
 int LAMMPS_NS::NeighborAutoPas::decide() {
   assert(lmp->autopas->is_initialized());
 
-  bool must_rebuild = Neighbor::decide();
-  bool autopas_rebuild = lmp->autopas->update_autopas();
-  return (must_rebuild || autopas_rebuild);
+  // AutoPas::updateContainer() turns all halo particles into dummies and removes
+  // owned particles that left the box on every call, so exchange atoms and
+  // re-send all ghosts on every step instead of following Neighbor::decide()
+  lmp->autopas->update_autopas();
+  return 1;
 }
